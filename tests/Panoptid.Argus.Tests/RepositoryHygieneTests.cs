@@ -20,7 +20,7 @@ public sealed class RepositoryHygieneTests
     /// <summary>Hosts that documentation may link to, besides the names reserved by RFC 2606.</summary>
     private static readonly HashSet<string> PublicHosts = new(StringComparer.OrdinalIgnoreCase)
     {
-        "api.panoptid.online", "github.com", "img.shields.io", "keepachangelog.com", "learn.microsoft.com", "semver.org", "www.nuget.org",
+        "api.nuget.org", "api.panoptid.online", "github.com", "img.shields.io", "keepachangelog.com", "learn.microsoft.com", "semver.org", "www.nuget.org",
     };
 
     private static readonly Regex ReservedHost = new(@"(^|\.)(example(\.com|\.net|\.org)?|test|invalid|localhost)$", RegexOptions.IgnoreCase);

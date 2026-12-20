@@ -1,0 +1,96 @@
+name: Publish to NuGet
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Package version to verify and publish (e.g. 1.0.0)'
+        required: true
+        default: '1.0.0'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  publish:
+    name: Build, test, pack, and push to NuGet.org
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Verify version matches Directory.Build.props
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            expected="${INPUT_VERSION#v}"
+          else
+            expected="${REF_NAME#v}"
+          fi
+          actual=$(sed -n 's:.*<VersionPrefix>\(.*\)</VersionPrefix>.*:\1:p' Directory.Build.props)
+          echo "Expected version: $expected"
+          echo "Directory.Build.props VersionPrefix: $actual"
+          if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+            echo "::error::Expected version '$expected' does not match Directory.Build.props '$actual'"
+            exit 1
+          fi
+
+      - name: Check NUGET_API_KEY secret
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          if [ -z "$NUGET_API_KEY" ]; then
+            echo "::error::Secret NUGET_API_KEY is not configured in repository Actions secrets."
+            exit 1
+          fi
+
+      - name: Build, warnings are errors
+        run: dotnet build -c Release -p:TreatWarningsAsErrors=true
+
+      - name: Test
+        run: dotnet test -c Release --no-build --logger "console;verbosity=normal"
+
+      - name: Pack
+        run: dotnet pack -c Release --no-build
+
+      - name: Verify package artifacts
+        run: |
+          version=$(sed -n 's:.*<VersionPrefix>\(.*\)</VersionPrefix>.*:\1:p' Directory.Build.props)
+          for id in Panoptid.Argus Panoptid.Argus.DependencyInjection Panoptid.Argus.Doctor; do
+            test -f "artifacts/$id.$version.nupkg" || { echo "Missing artifacts/$id.$version.nupkg"; exit 1; }
+            test -f "artifacts/$id.$version.snupkg" || { echo "Missing artifacts/$id.$version.snupkg"; exit 1; }
+          done
+          ls -la artifacts/
+
+      - name: Push packages and symbols to NuGet.org
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          dotnet nuget push "artifacts/*.nupkg" \
+            --api-key "$NUGET_API_KEY" \
+            --source "https://api.nuget.org/v3/index.json" \
+            --skip-duplicate
