@@ -88,7 +88,9 @@ builder.Services.AddArgusClient();
 
 Supply the two secrets outside of `appsettings.json`, for example as the environment
 variables `Argus__ApiKey` and `Argus__HmacSecret` or with `dotnet user-secrets`. The
-options are validated when the application starts: a mistake stops the start, not a user.
+options are validated and the client is built when the application starts, so a mistake
+stops the start, not a user. That includes a time span outside its range: in a
+configuration file a bare `"300"` is 300 days, so write `"00:00:00.300"`.
 
 Inject `IArgusClient`, a singleton:
 
@@ -180,7 +182,12 @@ argus.TryQueueEvent(new OutcomeEvent(OutcomeType.OtpVerify, storedDecisionId));
 
 `TryQueueEvent` returns at once and reports in the background. Disposing the client with
 `DisposeAsync`, which the container does when the application stops, delivers the reports
-in flight; `FlushAsync` waits for them earlier.
+in flight; `FlushAsync` waits for them earlier. A short-lived process, such as a console
+job or a function, must await one of them before it exits.
+
+When `MaxBackgroundEvents` reports are in flight, or the client is disposed, `TryQueueEvent`
+returns `false` and drops the report. `DroppedEventCount` counts these drops for your
+metrics; a warning is logged at most once a minute.
 
 To wait for the result, as in a queue worker, use `SendOtpVerifyAsync`,
 `SendOtpSendFailedAsync` or `SendEventAsync`. All of them accept the missing decision id
@@ -273,8 +280,9 @@ default.
 | `MaxBackgroundEvents` | `256` | Limit of queued outcome reports |
 | `Disabled` | `false` | Allow everything without network access |
 
-Timeouts are clamped to 20 ms to 10 s. A `CancellationToken` that is canceled earlier
-always wins.
+Timeouts are clamped to 20 ms to 10 s, `BreakerOpenDuration` to 1 s to 1 h.
+`AddArgusClient` refuses a value outside these ranges at start instead. A
+`CancellationToken` that is canceled earlier always wins.
 
 `ArgusClientDependencies`, the second argument of the constructor, replaces collaborators:
 
@@ -287,9 +295,11 @@ always wins.
 | `PhoneNormalizer` | `DefaultPhoneNormalizer` |
 | `Clock` | the system clock |
 
-If you bring your own `HttpClient`, build it on `ArgusHttpHandler.Create(options)` or set
-`AllowAutoRedirect = false` yourself. The SDK refuses an answer that came through a
-redirect, but it cannot stop a handler from following one.
+If you bring your own `HttpClient`, build it on `ArgusHttpHandler.Create(options)`, which
+applies the same limits to `ConnectTimeout`, or set `AllowAutoRedirect = false` yourself.
+The SDK refuses an answer that came through a redirect, but it cannot stop a handler from
+following one. Your handler cannot hold a call beyond its timeout either, even if it
+ignores the cancellation token.
 
 ## Timeouts
 
@@ -376,8 +386,14 @@ builder.Services.AddArgusClient();
 
 `IDistributedCache` has no atomic counter, so failures that happen at the same instant may
 count once and the breaker may open a little later. Implement `ICircuitBreakerStore` on
-the native commands of your store if that matters. Each store operation may take 50 ms at
-most, and a store that is down never stops an evaluation.
+the native commands of your store if that matters.
+
+A store that is down never stops an evaluation, nor the breaker. Each store operation may
+take 50 ms at most, or a quarter of the shortest timeout when that is shorter. After a
+failure the client leaves the store alone for 5 s and keeps counting in process memory, so
+Argus and Redis failing together still open the breaker; what it counted meanwhile still
+counts in this process when the store answers again. The outcome of a call is recorded in the background, after the
+decision is returned; `FlushAsync` and `DisposeAsync` wait for it.
 
 To replace the logic as well, register an `ICircuitBreaker`. It is asked before every call
 and told the outcome after it:
@@ -399,6 +415,9 @@ Phone numbers, account ids and device ids never leave your process. What Argus r
 | You pass | Argus receives |
 |---|---|
 | `PhoneNumber` | `phone_hash`, the first `PhonePrefixDigits` digits, the country |
+
+`phone_prefix` always leaves the last four digits out: a short number sends fewer digits,
+and none when fewer than two would remain.
 | `AccountId` | `account_hash` |
 | `DeviceId` | `device_hash` |
 | `IpAddress`, `Channel`, `Ja4`, `Attestation` | as given, after validation |
@@ -430,8 +449,10 @@ starts every history from zero. If you must change it, raise `HmacKeyVersion` at
 time. Every service that reports to the same Argus application needs the same secret.
 
 **Logs** contain no secret, phone number, account id, device id, end-user IP address or
-response body. Printing, logging or JSON-encoding `ArgusClientOptions` shows
-`***REDACTED***` in place of both secrets. `AddArgusClient` also removes the request
+response body; a phone number in an error message is masked, also when it is written with
+spaces, dashes or brackets. Printing, logging or JSON-encoding `ArgusClientOptions` shows
+`***REDACTED***` in place of both secrets, and `EvaluateRequest.ToString()` masks the
+identifiers and the IP address. `AddArgusClient` also removes the request
 logging of `IHttpClientFactory`, which would write IP addresses into the log.
 
 ## Phone numbers
@@ -444,17 +465,27 @@ The built-in normalizer turns what people type into E.164:
 | `0012025550100` | any | `+12025550100` |
 | `0812 0000 0000` | `ID` | `+6281200000000` |
 | `8 900 000-00-00` | `RU` | `+79000000000` |
+| `916 123 45 67` | `RU` | `+79161234567` |
+| `(202) 555-0100` | `US` | `+12025550100` |
+| `8123456789` | `ID` | refused, not Japan |
 
 It also reads Arabic, Persian, Devanagari, Bengali, Thai, Lao, Myanmar, Khmer and
 full-width digits. `PhoneCountryIso` on the request overrides `DefaultCountryIso` for one
 call. Argus derives the country from the number itself whenever it can; the country you
 state is sent only when the prefix is unknown.
 
-The normalizer knows trunk prefixes, not numbering plans. A national number written
-**without** its trunk prefix or country code, such as a ten-digit US number, is read as an
-international one. If your users type such numbers, add the country code yourself or plug
-in a phone number library as `IPhoneNormalizer`. A number that cannot be read costs only
-the phone signals, not the evaluation.
+With `DefaultCountryIso`, digits without `+` or `00` are a number of that country: after
+its trunk prefix, or with its own calling code in front. Where national numbers have one
+length, in the North American plan, Russia, Kazakhstan and Belarus, a number without
+either is completed too. Anything else is refused rather than read with the calling code
+of another country. Without `DefaultCountryIso` the digits are read as an international
+number.
+
+The normalizer knows trunk prefixes and these lengths, not numbering plans. If your users
+type numbers in other formats, add the country code yourself or plug in a phone number
+library as `IPhoneNormalizer`; if you have the E.164 number that you pass to your SMS
+gateway, pass that one. A number that cannot be read costs only the phone signals, not the
+evaluation.
 
 ## argus-doctor
 

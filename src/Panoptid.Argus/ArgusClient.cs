@@ -47,6 +47,12 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
 
     private const int MaxTokenBytes = 128;
 
+    /// <summary>How often a warning about dropped event reports may be written.</summary>
+    internal static readonly TimeSpan DroppedEventWarningInterval = TimeSpan.FromMinutes(1);
+
+    /// <summary>How long <see cref="DisposeAsync"/> waits for circuit breaker reports in flight.</summary>
+    internal static readonly TimeSpan BreakerReportFlushTimeout = TimeSpan.FromSeconds(1);
+
     private readonly ArgusClientOptions _options; // normalized, with the secrets masked
     private readonly IPhoneNormalizer _phoneNormalizer;
     private readonly Func<DateTimeOffset> _clock;
@@ -55,6 +61,10 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
     private readonly EntityHasher? _hasher; // null only when disabled
     private readonly ArgusTransport _transport;
     private readonly BackgroundEvents _background;
+    private readonly BackgroundEvents _breakerReports = new(int.MaxValue);
+    private readonly LogThrottle _fullWarnings = new(DroppedEventWarningInterval);
+    private readonly LogThrottle _stoppedWarnings = new(DroppedEventWarningInterval);
+    private long _droppedEvents;
     private int _disposed;
 
     /// <summary>Creates a client. It makes no network call.</summary>
@@ -77,7 +87,9 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
         _phoneNormalizer = dependencies?.PhoneNormalizer ?? new DefaultPhoneNormalizer();
         _hasher = normalized.Disabled ? null : new EntityHasher(normalized.HmacSecret, normalized.HmacKeyVersion);
         _breaker = dependencies?.CircuitBreaker ?? new StoreCircuitBreaker(
-            dependencies?.CircuitBreakerStore ?? new InMemoryCircuitBreakerStore(_clock),
+            dependencies?.CircuitBreakerStore is { } shared
+                ? new ResilientCircuitBreakerStore(shared, StoreTimeout(normalized), _clock, _log)
+                : new InMemoryCircuitBreakerStore(_clock),
             StoreCircuitBreaker.KeyFor(normalized.BaseUrl, normalized.ApiKey),
             normalized.BreakerFailureThreshold,
             normalized.BreakerOpenDuration,
@@ -91,6 +103,17 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
     /// A copy of the options in effect, after defaults and clamping, with the secrets masked.
     /// </summary>
     public ArgusClientOptions EffectiveOptions => _options.Masked();
+
+    /// <summary>
+    /// The number of event reports <see cref="TryQueueEvent"/> refused since the client was created,
+    /// because <see cref="ArgusClientOptions.MaxBackgroundEvents"/> reports were in flight or the client
+    /// was disposed. Each of them is an outcome Argus never learns, so export it as a metric.
+    /// </summary>
+    /// <remarks>
+    /// A refusal is logged as a warning at most once a minute, with this number; the other ones are
+    /// logged at the debug level.
+    /// </remarks>
+    public long DroppedEventCount => Interlocked.Read(ref _droppedEvents);
 
     /// <inheritdoc/>
     public Task<ArgusDecision> EvaluateOtpSendAsync(EvaluateRequest request, CancellationToken cancellationToken = default) =>
@@ -230,13 +253,16 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
             });
             if (start != BackgroundStart.Started)
             {
+                var dropped = Interlocked.Increment(ref _droppedEvents);
+                var full = start == BackgroundStart.Full;
                 _log.Log(
-                    ArgusLogLevel.Warning,
-                    start == BackgroundStart.Full
+                    (full ? _fullWarnings : _stoppedWarnings).TryEnter(_clock()) ? ArgusLogLevel.Warning : ArgusLogLevel.Debug,
+                    full
                         ? "argus: too many event reports in flight, dropping one"
                         : "argus: the client is disposed, dropping an event report",
                     ("event_type", WireNames.Of(outcome.Type)),
-                    ("limit", _options.MaxBackgroundEvents));
+                    ("limit", _options.MaxBackgroundEvents),
+                    ("dropped_total", dropped));
             }
             return start == BackgroundStart.Started;
         }
@@ -248,7 +274,13 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
     }
 
     /// <inheritdoc/>
-    public Task FlushAsync(CancellationToken cancellationToken = default) => _background.FlushAsync(cancellationToken);
+    /// <remarks>It also waits for the circuit breaker to record the outcomes of the calls so far.</remarks>
+    public async Task FlushAsync(CancellationToken cancellationToken = default)
+    {
+        await _background.FlushAsync(cancellationToken).ConfigureAwait(false);
+        // Event reports record their outcome before they end.
+        await _breakerReports.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
 
     /// <inheritdoc/>
     public async Task<NetIntel> GetNetIntelAsync(string ipAddress, CancellationToken cancellationToken = default)
@@ -363,19 +395,36 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
 
     /// <summary>
     /// Refuses new background events, waits for those in flight, each of which ends within its
-    /// timeout, and closes the connections.
+    /// timeout, lets the circuit breaker record their outcomes, for up to a second, and closes the
+    /// connections.
     /// </summary>
+    /// <remarks>
+    /// A short-lived process that shares the breaker through <see cref="ICircuitBreakerStore"/> must
+    /// dispose the client this way: otherwise the failures it saw may never reach the store.
+    /// </remarks>
     /// <returns>A task that ends when the client is disposed.</returns>
     public async ValueTask DisposeAsync()
     {
         _background.Stop();
         await _background.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+        using (var patience = new CancellationTokenSource(BreakerReportFlushTimeout))
+        {
+            try
+            {
+                await _breakerReports.FlushAsync(patience.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // A custom ICircuitBreaker that hangs must not keep the process from stopping.
+            }
+        }
         Dispose();
     }
 
     /// <summary>
-    /// Closes the connections at once. Background events in flight are lost: prefer
-    /// <see cref="DisposeAsync"/>, or call <see cref="FlushAsync"/> first.
+    /// Closes the connections at once. Background events in flight, and circuit breaker reports that
+    /// are still on their way to a shared store, are lost: prefer <see cref="DisposeAsync"/>, or call
+    /// <see cref="FlushAsync"/> first.
     /// </summary>
     public void Dispose()
     {
@@ -449,7 +498,7 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
         }
         finally
         {
-            await ReportAsync(permit, outcome).ConfigureAwait(false);
+            Report(permit, outcome);
         }
     }
 
@@ -512,16 +561,51 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
         }
     }
 
-    private async ValueTask ReportAsync(CircuitBreakerPermit permit, CircuitBreakerOutcome outcome)
+    /// <summary>
+    /// Tells the breaker how a call ended, without making the caller wait for a slow store: a report that
+    /// does not end at once goes on in the background, and <see cref="FlushAsync"/> and
+    /// <see cref="DisposeAsync"/> wait for it.
+    /// </summary>
+    private void Report(CircuitBreakerPermit permit, CircuitBreakerOutcome outcome)
     {
         try
         {
-            await _breaker.ReportAsync(permit, outcome).ConfigureAwait(false);
+            var report = _breaker.ReportAsync(permit, outcome);
+            if (report.IsCompleted)
+            {
+                // Completed, so this does not block; it rethrows a failure.
+                report.GetAwaiter().GetResult();
+                return;
+            }
+            _breakerReports.Track(ObserveAsync(report));
         }
         catch (Exception e)
         {
             _log.LogUnexpected("circuit breaker", e);
         }
+    }
+
+    private async Task ObserveAsync(ValueTask report)
+    {
+        try
+        {
+            await report.ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            _log.LogUnexpected("circuit breaker", e);
+        }
+    }
+
+    /// <summary>
+    /// The limit for each operation of a shared breaker store: at most 50 ms, and at most a quarter of
+    /// the shortest call timeout. A caller waits for two of them at most, so the breaker never takes more
+    /// than half of a call's time.
+    /// </summary>
+    private static TimeSpan StoreTimeout(ArgusClientOptions normalized)
+    {
+        var quarter = TimeSpan.FromTicks(normalized.ShortestCallTimeout().Ticks / 4);
+        return quarter < StoreCircuitBreaker.StoreTimeout ? quarter : StoreCircuitBreaker.StoreTimeout;
     }
 
     private EvaluateBody EvaluateBody(string eventName, string ip, EvaluateRequest request)

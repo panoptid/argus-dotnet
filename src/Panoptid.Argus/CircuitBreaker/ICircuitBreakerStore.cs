@@ -9,9 +9,18 @@ namespace Panoptid.Argus;
 /// one breaker between processes.
 /// </summary>
 /// <remarks>
-/// Implementations must be safe for concurrent use. Each operation may take 50 ms at most; after that
-/// the SDK goes on without it. An operation that fails never affects the caller: a state that cannot
-/// be loaded counts as closed.
+/// <para>
+/// Implementations must be safe for concurrent use. Each operation may take 50 ms from its start, or a
+/// quarter of the shortest call timeout when that is shorter; after that the SDK goes on without it,
+/// even if the operation ignores its token or blocks its thread. An operation that fails never affects
+/// the caller.
+/// </para>
+/// <para>
+/// After a failure or a timeout the SDK leaves the store alone for 5 seconds, then tries one operation
+/// again. Meanwhile the breaker keeps its state in process memory, so that it still opens when Argus
+/// fails together with the store, and goes on counting what it learned meanwhile once the store answers
+/// again.
+/// </para>
 /// </remarks>
 public interface ICircuitBreakerStore
 {
@@ -19,7 +28,7 @@ public interface ICircuitBreakerStore
     /// <param name="key">
     /// Identifies the endpoint and the API key, without revealing the latter.
     /// </param>
-    /// <param name="cancellationToken">Canceled after 50 ms.</param>
+    /// <param name="cancellationToken">Canceled after 50 ms at most.</param>
     /// <returns>The state, or the default value when there is none.</returns>
     ValueTask<CircuitBreakerState> LoadAsync(string key, CancellationToken cancellationToken);
 
@@ -29,7 +38,7 @@ public interface ICircuitBreakerStore
     /// </summary>
     /// <param name="key">Identifies the endpoint and the API key.</param>
     /// <param name="timeToLive">How long to remember the count.</param>
-    /// <param name="cancellationToken">Canceled after 50 ms.</param>
+    /// <param name="cancellationToken">Canceled after 50 ms at most.</param>
     /// <returns>The new count.</returns>
     ValueTask<int> AddFailureAsync(string key, TimeSpan timeToLive, CancellationToken cancellationToken);
 
@@ -38,7 +47,7 @@ public interface ICircuitBreakerStore
     /// <see cref="CircuitBreakerState.OpenUntil"/> unchanged.
     /// </summary>
     /// <param name="key">Identifies the endpoint and the API key.</param>
-    /// <param name="cancellationToken">Canceled after 50 ms.</param>
+    /// <param name="cancellationToken">Canceled after 50 ms at most.</param>
     /// <returns>A task that ends with the operation.</returns>
     ValueTask ClearFailuresAsync(string key, CancellationToken cancellationToken);
 
@@ -50,7 +59,7 @@ public interface ICircuitBreakerStore
     /// <param name="key">Identifies the endpoint and the API key.</param>
     /// <param name="state">The new state.</param>
     /// <param name="timeToLive">How long to remember it.</param>
-    /// <param name="cancellationToken">Canceled after 50 ms.</param>
+    /// <param name="cancellationToken">Canceled after 50 ms at most.</param>
     /// <returns>A task that ends with the operation.</returns>
     ValueTask OpenAsync(string key, CircuitBreakerState state, TimeSpan timeToLive, CancellationToken cancellationToken);
 }

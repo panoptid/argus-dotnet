@@ -14,7 +14,7 @@ internal enum BackgroundStart
     Stopped,
 }
 
-/// <summary>Runs a bounded number of event reports in the background.</summary>
+/// <summary>Runs a bounded number of event reports in the background, and keeps track of other background work.</summary>
 internal sealed class BackgroundEvents
 {
     private readonly int _limit;
@@ -40,6 +40,19 @@ internal sealed class BackgroundEvents
             // Waits for the lock when the report is faster than this method.
             task.ContinueWith(Finished, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             return BackgroundStart.Started;
+        }
+    }
+
+    /// <summary>
+    /// Adds a task that is already running, so that <see cref="FlushAsync"/> waits for it. Neither the
+    /// limit nor <see cref="Stop"/> applies.
+    /// </summary>
+    public void Track(Task task)
+    {
+        lock (_running)
+        {
+            _running.Add(task);
+            task.ContinueWith(Finished, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
     }
 

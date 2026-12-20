@@ -25,7 +25,9 @@ What it sets up:
 
 - `IArgusClient` as a singleton, with a long-lived handler from `IHttpClientFactory` that
   never follows redirects. The returned `IHttpClientBuilder` customizes it.
-- Options validated when the application starts.
+- Options validated, and the client built, when the application starts: a wrong setting,
+  a time span such as `"300"` that means 300 days, or a missing `IDistributedCache` stops
+  the start instead of failing requests.
 - Log records through `ILogger`, in the category `Panoptid.Argus`, without secrets or
   identifiers.
 - Queued outcome reports are delivered when the application stops.

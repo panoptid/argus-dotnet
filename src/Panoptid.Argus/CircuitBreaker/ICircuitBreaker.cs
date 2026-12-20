@@ -15,8 +15,9 @@ namespace Panoptid.Argus;
 /// processes, implement <see cref="ICircuitBreakerStore"/> instead of this interface.
 /// </para>
 /// <para>
-/// Implementations must be safe for concurrent use and fast: the time they take adds to the call. An
-/// exception thrown here never affects the caller; a breaker that fails counts as closed.
+/// Implementations must be safe for concurrent use and fast: the time <see cref="AcquireAsync"/> takes
+/// adds to the call. An exception thrown here never affects the caller; a breaker that fails counts as
+/// closed.
 /// </para>
 /// </remarks>
 public interface ICircuitBreaker
@@ -32,7 +33,10 @@ public interface ICircuitBreaker
     /// </summary>
     /// <param name="permit">The permit of the call.</param>
     /// <param name="outcome">How it ended.</param>
-    /// <returns>A task that ends when the outcome is recorded.</returns>
+    /// <returns>
+    /// A task that ends when the outcome is recorded. The client does not wait for it before it returns
+    /// the result of the call; <see cref="IArgusClient.FlushAsync"/> and <c>DisposeAsync</c> do.
+    /// </returns>
     ValueTask ReportAsync(CircuitBreakerPermit permit, CircuitBreakerOutcome outcome);
 }
 

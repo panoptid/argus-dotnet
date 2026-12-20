@@ -5,6 +5,63 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- An `HttpClient` of your own whose handler ignores the cancellation token, blocks its
+  thread or never ends the response body can no longer hold an evaluation, an outcome
+  report, the half-open probe or `DisposeAsync` beyond the timeout. A response that arrives
+  too late is disposed.
+- `ArgusHttpHandler.Create` applies the limits of the client: `ConnectTimeout` never
+  exceeds `EvaluateTimeout`, and an out-of-range value is clamped.
+- A shared `ICircuitBreakerStore` that is down is left alone for 5 seconds after a failure
+  instead of being waited for on every call. Meanwhile the breaker counts in process
+  memory, so Argus and the store failing together still open it, and what it counted
+  meanwhile still counts in this process once the store answers again. A store operation that blocks its thread no longer
+  delays the call, and a busy thread pool is not taken for a store failure.
+- Recording the outcome of a call in a slow store no longer delays the result.
+  `FlushAsync` waits for it, `DisposeAsync` for at most one second.
+- The breaker opens when the failure count passes the threshold without hitting it
+  exactly, as with concurrent failures in a non-atomic store or an open period that was
+  lost; calls that were in flight when it opened do not extend it.
+- On .NET Framework a request whose kept-alive connection was closed by the server is
+  repeated once, as on .NET 8: the `IOException` or `WebException` is now found anywhere in
+  the chain of inner exceptions.
+- `phone_prefix` always leaves the last four digits out, and is omitted when fewer than two
+  digits would remain.
+
+### Changed
+
+- With `DefaultCountryIso`, `DefaultPhoneNormalizer` no longer reads digits without `+` or
+  `00` with the calling code of another country: `(202) 555-0100` in the US became `+20…`,
+  Egypt. A national number of a country with a fixed length (the North American plan,
+  Russia, Kazakhstan, Belarus) is completed with its calling code; anything else that is
+  neither trunk-prefixed nor led by the country's own code is refused. Such numbers get a
+  different `phone_hash`; the old one belonged to a number in another country. Without a
+  default country nothing changes.
+- `AddArgusClient` builds the client when the host starts, so a missing `IDistributedCache`
+  for `AddArgusDistributedCircuitBreaker` stops the start with a message that says what to
+  register. `Panoptid.Argus.DependencyInjection` now depends on
+  `Microsoft.Extensions.Hosting.Abstractions`.
+- Validation at start refuses a time span outside its range, 20 ms to 10 s for the timeouts
+  and 1 s to 1 h for `BreakerOpenDuration`. In a configuration file `"300"` is 300 days.
+- The release workflow builds, tests and packs in a job without publishing permissions;
+  only the publish job may request an OIDC token, and it publishes only commits on
+  `master`, with exactly the packages the build job made.
+
+### Added
+
+- `ArgusClient.DroppedEventCount`, the number of outcome reports `TryQueueEvent` dropped.
+  The warning about a drop is logged at most once a minute for each cause, the others at
+  the debug level.
+
+### Security
+
+- Log records mask phone numbers written with spaces, dashes or brackets, not only
+  runs of digits.
+- `EvaluateRequest.ToString()` masks the IP address as well.
+
 ## [1.0.0] - 2026-12-20
 
 First public release of `Panoptid.Argus`, `Panoptid.Argus.DependencyInjection` and
@@ -51,4 +108,5 @@ First public release of `Panoptid.Argus`, `Panoptid.Argus.DependencyInjection` a
   `Idempotency-Key` and `event_id` values are replaced by their SHA-256.
 - Responses longer than 1 MiB are refused.
 
+[Unreleased]: https://github.com/panoptid/argus-dotnet/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/panoptid/argus-dotnet/releases/tag/v1.0.0

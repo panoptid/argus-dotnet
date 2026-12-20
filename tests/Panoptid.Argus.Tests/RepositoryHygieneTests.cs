@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -13,9 +14,17 @@ namespace Panoptid.Argus.Tests;
 /// Keeps private details out of this public repository. The tests are allowlists on purpose: naming
 /// forbidden values here would publish them.
 /// </summary>
+/// <remarks>
+/// They check the files git tracks or would track, new ones included, so that ignored build output never
+/// fails them; local notes and editor settings are skipped even when no .gitignore names them. Outside a
+/// git checkout, such as an extracted source archive, they walk the tree instead.
+/// </remarks>
 public sealed class RepositoryHygieneTests
 {
-    private static readonly string[] SkippedDirectories = { ".git", ".idea", ".vs", ".vscode", "artifacts", "bin", "obj", "TestResults" };
+    private static readonly string[] SkippedDirectories =
+    {
+        ".git", ".idea", ".obsidian", ".vs", ".vscode", "artifacts", "bin", "obj", "TestResults",
+    };
 
     /// <summary>Hosts that documentation may link to, besides the names reserved by RFC 2606.</summary>
     private static readonly HashSet<string> PublicHosts = new(StringComparer.OrdinalIgnoreCase)
@@ -45,7 +54,7 @@ public sealed class RepositoryHygieneTests
     {
         var problems = new List<string>();
         var scanned = 0;
-        foreach (var path in Files(Root))
+        foreach (var path in (IEnumerable<string>?)TrackedFiles(Root) ?? Files(Root))
         {
             var text = File.ReadAllText(path);
             if (text.Contains('\0'))
@@ -131,6 +140,46 @@ public sealed class RepositoryHygieneTests
             ? b[0] == 127 || (b[0], b[1], b[2]) is (192, 0, 2) or (198, 51, 100) or (203, 0, 113)
             : address.Equals(IPAddress.IPv6Any) || IPAddress.IsLoopback(address) || address.IsIPv6LinkLocal
                 || (b[0], b[1], b[2], b[3]) is (0x20, 0x01, 0x0d, 0xb8);
+    }
+
+    /// <summary>
+    /// The files git tracks or would add, without ignored ones, or <see langword="null"/> when git cannot tell.
+    /// </summary>
+    private static string[]? TrackedFiles(string root)
+    {
+        try
+        {
+            using var git = Process.Start(new ProcessStartInfo("git", "ls-files -z --cached --others --exclude-standard")
+            {
+                WorkingDirectory = root,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            });
+            if (git is null)
+            {
+                return null;
+            }
+            var errors = git.StandardError.ReadToEndAsync();
+            var output = git.StandardOutput.ReadToEnd();
+            git.WaitForExit();
+            _ = errors.Result;
+            if (git.ExitCode != 0)
+            {
+                return null;
+            }
+            var files = output.Split('\0', StringSplitOptions.RemoveEmptyEntries)
+                .Select(name => Path.Combine(root, name.Replace('/', Path.DirectorySeparatorChar)))
+                .Where(File.Exists) // deleted, but not yet committed
+                .Where(path => !Path.GetRelativePath(root, path).Split(Path.DirectorySeparatorChar).Any(SkippedDirectories.Contains))
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+            return files.Length > 0 ? files : null;
+        }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
+        {
+            return null; // no git
+        }
     }
 
     private static IEnumerable<string> Files(string directory) =>

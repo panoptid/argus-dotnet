@@ -6,7 +6,8 @@ namespace Panoptid.Argus;
 
 /// <summary>
 /// Makes third-party text, such as transport errors and problem titles, safe to log: secrets, bearer
-/// tokens and long digit runs are masked, control characters removed and the length bounded.
+/// tokens and anything that could be a phone number are masked, control characters removed and the
+/// length bounded.
 /// </summary>
 internal sealed class Redactor
 {
@@ -14,8 +15,27 @@ internal sealed class Redactor
 
     private static readonly Regex Bearer = new(@"bearer\s+\S+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-    /// <summary>Anything that could be a phone number.</summary>
-    private static readonly Regex LongDigits = new(@"\+?[0-9]{8,}", RegexOptions.CultureInvariant);
+    /// <summary>
+    /// Anything that could be a phone number:
+    /// <list type="bullet">
+    /// <item><description>
+    /// <c>+</c> and at least seven digits, separated by spaces, dashes, dots or parentheses, as in
+    /// <c>+62 812-0000-0123</c>;
+    /// </description></item>
+    /// <item><description>
+    /// a run of at least eight digits, wherever it is, as in <c>%2B6281200000123</c>;
+    /// </description></item>
+    /// <item><description>
+    /// at least eight digits separated by spaces, dashes or parentheses, as in <c>(202) 555-0100</c>, but
+    /// not an ISO 8601 date; dots are left alone, for the sake of IP addresses and versions.
+    /// </description></item>
+    /// </list>
+    /// </summary>
+    private static readonly Regex PhoneLike = new(
+        @"\+[0-9](?:[ \u00A0\-\u2010-\u2015.()]{0,3}[0-9]){6,}"
+        + @"|[0-9]{8,}"
+        + @"|(?<![0-9A-Za-z\-\u2010-\u2015])(?![0-9]{4}-[0-9]{2}-[0-9]{2}(?![0-9]))\(?[0-9](?:[ \u00A0\-\u2010-\u2015()]{0,3}[0-9]){7,}",
+        RegexOptions.CultureInvariant);
 
     private readonly string[] _secrets;
 
@@ -28,11 +48,12 @@ internal sealed class Redactor
     public string Redact(string text)
     {
         text = MaskSecrets(text);
-        text = LongDigits.Replace(text, ArgusSdk.Redacted);
+        // First, so that a number broken by a tab or a line feed is still found.
         if (text.Any(char.IsControl))
         {
             text = new string(text.Select(c => char.IsControl(c) ? ' ' : c).ToArray());
         }
+        text = PhoneLike.Replace(text, ArgusSdk.Redacted);
         if (text.Length > MaxLength)
         {
             var end = char.IsHighSurrogate(text[MaxLength - 1]) ? MaxLength - 1 : MaxLength;
@@ -50,7 +71,7 @@ internal sealed class Redactor
     {
         for (var e = exception; e is not null; e = e.InnerException)
         {
-            if (LongDigits.IsMatch(e.Message))
+            if (PhoneLike.IsMatch(e.Message.Replace('\t', ' ').Replace('\n', ' ').Replace('\r', ' ')))
             {
                 return null;
             }

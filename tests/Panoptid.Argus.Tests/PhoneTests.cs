@@ -29,11 +29,18 @@ public sealed class PhoneTests
     [InlineData("8 700 000 01 23", "KZ", "+77000000123")]
     [InlineData("8 (900) 000-01-23", "ru", "+79000000123")]
     [InlineData("89000000123", "", "+89000000123")] // 8 without a country is left alone
-    [InlineData("89000000123", "VN", "+89000000123")]
+    [InlineData("89000000123", "VN", null)] // nor read as a number of another country
     [InlineData("84912345678", "", "+84912345678")] // Vietnam is not rewritten to +7
     [InlineData("85512345678", "KH", "+85512345678")] // nor Cambodia
     [InlineData("8613800000123", "CN", "+8613800000123")] // nor China
-    [InlineData("8900000012", "RU", "+8900000012")] // 8 with nine digits is left alone
+    [InlineData("8900000012", "RU", null)] // 8 with nine digits is a mistake, not a number
+    [InlineData("916 123 45 67", "RU", "+79161234567")] // a national number without the trunk prefix
+    [InlineData("701 123 45 67", "KZ", "+77011234567")]
+    [InlineData("29 000 01 23", "BY", "+375290000123")]
+    [InlineData("375 29 000 01 23", "BY", "+375290000123")]
+    [InlineData("7011234567", "RU", "+77011234567")] // +7 is shared with Kazakhstan, as with the trunk prefix
+    [InlineData("8 701 123 45 67", "RU", "+77011234567")]
+    [InlineData("79000000", "RU", null)]
     [InlineData("79000000123", "RU", "+79000000123")]
     [InlineData("0812-0000-0123", "ID", "+6281200000123")]
     [InlineData("0912 345 678", "VN", "+84912345678")]
@@ -45,7 +52,26 @@ public sealed class PhoneTests
     [InlineData("07700 900123", "GB", "+447700900123")]
     [InlineData("8 029 000-01-23", "BY", "+375290000123")] // trunk 80
     [InlineData("08120000123", "", null)] // a national format needs a country
-    [InlineData("2025550100", "US", "+2025550100")] // a country without a trunk rule
+    [InlineData("2025550100", "US", "+12025550100")] // a national number of the North American plan
+    [InlineData("(202) 555-0100", "US", "+12025550100")] // not Egypt (+20)
+    [InlineData("1 (202) 555-0100", "US", "+12025550100")]
+    [InlineData("416 555 0100", "CA", "+14165550100")]
+    [InlineData("809 555 0100", "DO", "+18095550100")]
+    [InlineData("1025550100", "US", null)] // area codes start with 2 to 9
+    [InlineData("2021550100", "US", null)] // and so do exchange codes
+    [InlineData("202555010", "US", null)]
+    [InlineData("12025550100", "", "+12025550100")]
+    [InlineData("2025550100", "", "+2025550100")] // without a country, digits are international
+    [InlineData("8123456789", "ID", null)] // not Japan (+81)
+    [InlineData("6281200000123", "ID", "+6281200000123")] // the country's own calling code
+    [InlineData("9876543210", "IN", null)] // not Iran (+98)
+    [InlineData("919876543210", "IN", "+919876543210")]
+    [InlineData("3123456789", "IT", null)] // a country without a rule: not the Netherlands (+31)
+    [InlineData("393123456789", "IT", "+393123456789")]
+    [InlineData("2471234", "SH", "+2471234")] // a country with two calling codes
+    [InlineData("2901234", "SH", "+2901234")]
+    [InlineData("07781 123456", "GG", null)]
+    [InlineData("2025550100", "ZZ", "+2025550100")] // a code that names no known country counts as none
     [InlineData("\u06f0\u06f9\u06f1\u06f2 \u06f0\u06f0\u06f0 \u06f0\u06f1\u06f2\u06f3", "IR", "+989120000123")] // Persian
     [InlineData("+\u0662\u0660\u0661\u0660\u0660\u0660\u0660\u0660\u0661\u0662\u0663\u0664", "", "+201000001234")] // Arabic
     [InlineData("\u09e6\u09e7\u09ed\u09e7\u09e8-\u09e9\u09ea\u09eb\u09ec\u09ed\u09ee", "BD", "+8801712345678")] // Bengali
@@ -88,7 +114,10 @@ public sealed class PhoneTests
             Assert.Equal(e164, Normalizer.Normalize(e164, country)); // idempotent
             for (var digits = -1; digits <= 20; digits++)
             {
-                Assert.Matches(@"\A\+[1-9][0-9]{1,6}\z", PhoneNumbers.GetSafePrefix(e164, digits)!);
+                var prefix = PhoneNumbers.GetSafePrefix(e164, digits)!;
+                Assert.Matches(@"\A\+[1-9][0-9]{1,6}\z", prefix);
+                Assert.True(e164.Length - prefix.Length >= 4, $"{prefix} reveals too much of {e164}");
+                Assert.StartsWith(prefix, e164, StringComparison.Ordinal);
             }
         }
     }
@@ -103,6 +132,58 @@ public sealed class PhoneTests
     [InlineData(99, "+6281200")]
     public void The_prefix_has_two_to_seven_digits(int digits, string expected) =>
         Assert.Equal(expected, PhoneNumbers.GetSafePrefix("+6281200000123", digits));
+
+    /// <summary>A short number must never be sent whole, nor with only a digit or two hidden.</summary>
+    [Theory]
+    [InlineData("+6831234", 7, "+683")]
+    [InlineData("+6831234", 5, "+683")]
+    [InlineData("+6831234", 3, "+683")]
+    [InlineData("+6831234", 2, "+68")]
+    [InlineData("+68312345", 7, "+6831")]
+    [InlineData("+683123456", 7, "+68312")]
+    [InlineData("+6831234567", 7, "+683123")]
+    [InlineData("+68312345678", 7, "+6831234")]
+    [InlineData("+683123456789", 7, "+6831234")]
+    [InlineData("+123456789012345", 99, "+1234567")]
+    public void At_least_four_digits_stay_hidden(string e164, int digits, string expected) =>
+        Assert.Equal(expected, PhoneNumbers.GetSafePrefix(e164, digits));
+
+    [Fact]
+    public void Calling_codes_come_from_the_country_tables()
+    {
+        Assert.Equal(new[] { "1" }, DefaultPhoneNormalizer.CallingCodesOf("US"));
+        Assert.Equal(new[] { "1" }, DefaultPhoneNormalizer.CallingCodesOf("CA"));
+        Assert.Equal(new[] { "7" }, DefaultPhoneNormalizer.CallingCodesOf("RU"));
+        Assert.Equal(new[] { "7" }, DefaultPhoneNormalizer.CallingCodesOf("KZ"));
+        Assert.Equal(new[] { "44" }, DefaultPhoneNormalizer.CallingCodesOf("GB"));
+        Assert.Equal(new[] { "44" }, DefaultPhoneNormalizer.CallingCodesOf("JE"));
+        Assert.Equal(new[] { "62" }, DefaultPhoneNormalizer.CallingCodesOf("ID"));
+        Assert.Equal(new[] { "247", "290" }, DefaultPhoneNormalizer.CallingCodesOf("SH"));
+        Assert.Empty(DefaultPhoneNormalizer.CallingCodesOf("ZZ"));
+    }
+
+    /// <summary>
+    /// With a default country, digits without "+" or "00" are never read with another country's code.
+    /// </summary>
+    [Fact]
+    public void A_default_country_never_yields_a_foreign_number()
+    {
+        var random = new Random(20261221);
+        var countries = new[] { "US", "CA", "RU", "KZ", "BY", "ID", "IN", "GB", "DE", "IT", "VN", "KH", "SH", "JE" };
+        for (var i = 0; i < 20_000; i++)
+        {
+            var digits = new string(Enumerable.Range(0, random.Next(6, 16)).Select(_ => (char)('0' + random.Next(10))).ToArray());
+            if (digits.StartsWith("00", StringComparison.Ordinal))
+            {
+                continue;
+            }
+            var country = countries[random.Next(countries.Length)];
+            if (Normalizer.Normalize(digits, country) is { } e164)
+            {
+                Assert.Contains(DefaultPhoneNormalizer.CallingCodesOf(country), code => e164.StartsWith("+" + code, StringComparison.Ordinal));
+            }
+        }
+    }
 
     [Theory]
     [InlineData("+1234567", true)]

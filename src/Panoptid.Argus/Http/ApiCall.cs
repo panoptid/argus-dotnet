@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Text.Json.Serialization.Metadata;
@@ -18,6 +19,7 @@ internal sealed class ApiCall<T>
         Timeout = timeout;
         ResponseType = responseType;
         IsValid = isValid;
+        Started = Stopwatch.GetTimestamp();
     }
 
     /// <summary>The value of <see cref="ArgusException.Operation"/>.</summary>
@@ -27,7 +29,11 @@ internal sealed class ApiCall<T>
 
     public string Path { get; }
 
+    /// <summary>The configured limit for the whole call, circuit breaker included.</summary>
     public TimeSpan Timeout { get; }
+
+    /// <summary>When the call began, as a <see cref="Stopwatch"/> timestamp.</summary>
+    public long Started { get; }
 
     public JsonTypeInfo<T> ResponseType { get; }
 
@@ -52,6 +58,17 @@ internal sealed class ApiCall<T>
 
     /// <summary>Whether to send the API key.</summary>
     public bool Authorize { get; set; } = true;
+
+    /// <summary>
+    /// What is left of <see cref="Timeout"/> for the HTTP exchange, after the circuit breaker took its
+    /// share. Argus always gets at least half of it, so that a slow breaker is never blamed on Argus.
+    /// </summary>
+    public TimeSpan Remaining()
+    {
+        var left = Timeout - TimeSpan.FromSeconds((Stopwatch.GetTimestamp() - Started) / (double)Stopwatch.Frequency);
+        var half = TimeSpan.FromTicks(Timeout.Ticks / 2);
+        return left > half ? left : half;
+    }
 }
 
 /// <summary>The result of an <see cref="ApiCall{T}"/>: a response or a failure.</summary>
