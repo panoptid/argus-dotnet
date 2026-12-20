@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Runs the same tests against the netstandard2.0 builds, which no .NET application would load
+       by itself when a net8.0 build is there. -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RollForward>Major</RollForward>
+    <IsTestProject>true</IsTestProject>
+    <RootNamespace>Panoptid.Argus.Tests</RootNamespace>
+    <DefineConstants>$(DefineConstants);TEST_NETSTANDARD</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <!-- The netstandard2.0 build takes IAsyncDisposable from here. -->
+    <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Panoptid.Argus\Panoptid.Argus.csproj"
+                      SetTargetFramework="TargetFramework=netstandard2.0" />
+    <ProjectReference Include="..\..\src\Panoptid.Argus.DependencyInjection\Panoptid.Argus.DependencyInjection.csproj"
+                      SetTargetFramework="TargetFramework=netstandard2.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Panoptid.Argus.Tests\**\*.cs"
+             Exclude="..\Panoptid.Argus.Tests\bin\**;..\Panoptid.Argus.Tests\obj\**;..\Panoptid.Argus.Tests\DoctorTests.cs;..\Panoptid.Argus.Tests\RepositoryHygieneTests.cs"
+             LinkBase="Shared" />
+    <EmbeddedResource Include="..\Panoptid.Argus.Tests\Fixtures\phone-country-tables.json" LogicalName="phone-country-tables.json" />
+  </ItemGroup>
+
+</Project>

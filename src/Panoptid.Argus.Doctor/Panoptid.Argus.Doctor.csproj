@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <!-- Runs on whatever .NET the host has, from 8 up. -->
+    <RollForward>LatestMajor</RollForward>
+    <AssemblyName>argus-doctor</AssemblyName>
+    <RootNamespace>Panoptid.Argus.Doctor</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+
+    <IsPackable>true</IsPackable>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>argus-doctor</ToolCommandName>
+    <PackageId>Panoptid.Argus.Doctor</PackageId>
+    <Title>argus-doctor</Title>
+    <Description>Checks a host before it goes live with the PanoptID Argus SDK: reachability, latency of cold and pooled connections with a timeout recommendation, API key, hashing and clock skew.</Description>
+    <PackageTags>panoptid;argus;antifraud;diagnostics;dotnet-tool</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Panoptid.Argus\Panoptid.Argus.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Panoptid.Argus.Tests" />
+  </ItemGroup>
+
+</Project>

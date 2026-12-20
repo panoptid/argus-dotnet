@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>netstandard2.0;net8.0</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <PackageId>Panoptid.Argus</PackageId>
+    <Title>PanoptID Argus SDK</Title>
+    <Description>Official .NET client for PanoptID Argus, a real-time antifraud API for OTP and login flows: SMS pumping protection, login risk decisions and IP intelligence. Fails open, hashes identifiers locally and has a built-in circuit breaker.</Description>
+    <PackageTags>panoptid;argus;antifraud;fraud-prevention;sms-pumping;otp;2fa;login;ip-intelligence</PackageTags>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <EnablePackageValidation>true</EnablePackageValidation>
+    <IsAotCompatible Condition="'$(TargetFramework)' == 'net8.0'">true</IsAotCompatible>
+  </PropertyGroup>
+
+  <!-- The only dependency, and only where the framework does not bring it. -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
+    <PackageReference Include="System.Text.Json" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="argus-doctor" />
+    <InternalsVisibleTo Include="Panoptid.Argus.Tests" />
+    <InternalsVisibleTo Include="Panoptid.Argus.NetStandard.Tests" />
+  </ItemGroup>
+
+</Project>

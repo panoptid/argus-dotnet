@@ -1,0 +1,99 @@
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Panoptid.Argus;
+
+/// <summary>
+/// Keeps the state of the built-in circuit breaker. Implement it on top of Redis or Valkey to share
+/// one breaker between processes.
+/// </summary>
+/// <remarks>
+/// Implementations must be safe for concurrent use. Each operation may take 50 ms at most; after that
+/// the SDK goes on without it. An operation that fails never affects the caller: a state that cannot
+/// be loaded counts as closed.
+/// </remarks>
+public interface ICircuitBreakerStore
+{
+    /// <summary>Returns the state stored under a key.</summary>
+    /// <param name="key">
+    /// Identifies the endpoint and the API key, without revealing the latter.
+    /// </param>
+    /// <param name="cancellationToken">Canceled after 50 ms.</param>
+    /// <returns>The state, or the default value when there is none.</returns>
+    ValueTask<CircuitBreakerState> LoadAsync(string key, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Adds one to <see cref="CircuitBreakerState.Failures"/>, atomically if possible, and keeps the
+    /// state for at least <paramref name="timeToLive"/>.
+    /// </summary>
+    /// <param name="key">Identifies the endpoint and the API key.</param>
+    /// <param name="timeToLive">How long to remember the count.</param>
+    /// <param name="cancellationToken">Canceled after 50 ms.</param>
+    /// <returns>The new count.</returns>
+    ValueTask<int> AddFailureAsync(string key, TimeSpan timeToLive, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Sets <see cref="CircuitBreakerState.Failures"/> to zero and leaves
+    /// <see cref="CircuitBreakerState.OpenUntil"/> unchanged.
+    /// </summary>
+    /// <param name="key">Identifies the endpoint and the API key.</param>
+    /// <param name="cancellationToken">Canceled after 50 ms.</param>
+    /// <returns>A task that ends with the operation.</returns>
+    ValueTask ClearFailuresAsync(string key, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Stores a state and keeps it for at least <paramref name="timeToLive"/>. A stored
+    /// <see cref="CircuitBreakerState.OpenUntil"/> that is later must win, so that a short open period
+    /// never cuts a longer one short.
+    /// </summary>
+    /// <param name="key">Identifies the endpoint and the API key.</param>
+    /// <param name="state">The new state.</param>
+    /// <param name="timeToLive">How long to remember it.</param>
+    /// <param name="cancellationToken">Canceled after 50 ms.</param>
+    /// <returns>A task that ends with the operation.</returns>
+    ValueTask OpenAsync(string key, CircuitBreakerState state, TimeSpan timeToLive, CancellationToken cancellationToken);
+}
+
+/// <summary>What an <see cref="ICircuitBreakerStore"/> keeps for one endpoint.</summary>
+public readonly struct CircuitBreakerState : IEquatable<CircuitBreakerState>
+{
+    /// <summary>Creates a state.</summary>
+    /// <param name="failures">The number of consecutive failures.</param>
+    /// <param name="openUntil">The end of the current or the last open period.</param>
+    public CircuitBreakerState(int failures, DateTimeOffset openUntil)
+    {
+        Failures = failures;
+        OpenUntil = openUntil;
+    }
+
+    /// <summary>The number of consecutive failures.</summary>
+    public int Failures { get; }
+
+    /// <summary>
+    /// The end of the current or the last open period. It is the default value when the breaker never
+    /// opened.
+    /// </summary>
+    public DateTimeOffset OpenUntil { get; }
+
+    /// <summary>Compares two states.</summary>
+    /// <param name="left">A state.</param>
+    /// <param name="right">Another state.</param>
+    /// <returns><see langword="true"/> when they are equal.</returns>
+    public static bool operator ==(CircuitBreakerState left, CircuitBreakerState right) => left.Equals(right);
+
+    /// <summary>Compares two states.</summary>
+    /// <param name="left">A state.</param>
+    /// <param name="right">Another state.</param>
+    /// <returns><see langword="true"/> when they are different.</returns>
+    public static bool operator !=(CircuitBreakerState left, CircuitBreakerState right) => !left.Equals(right);
+
+    /// <inheritdoc/>
+    public bool Equals(CircuitBreakerState other) => Failures == other.Failures && OpenUntil == other.OpenUntil;
+
+    /// <inheritdoc/>
+    public override bool Equals(object? obj) => obj is CircuitBreakerState other && Equals(other);
+
+    /// <inheritdoc/>
+    public override int GetHashCode() => OpenUntil.GetHashCode() ^ Failures;
+}
