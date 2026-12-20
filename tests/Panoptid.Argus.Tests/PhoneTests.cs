@@ -33,7 +33,7 @@ public sealed class PhoneTests
     [InlineData("84912345678", "", "+84912345678")] // Vietnam is not rewritten to +7
     [InlineData("85512345678", "KH", "+85512345678")] // nor Cambodia
     [InlineData("8613800000123", "CN", "+8613800000123")] // nor China
-    [InlineData("8900000012", "RU", null)] // 8 with nine digits is a mistake, not a number
+    [InlineData("8900000012", "RU", "+78900000012")] // ten-digit national number without trunk prefix (e.g. 812 Saint Petersburg)
     [InlineData("916 123 45 67", "RU", "+79161234567")] // a national number without the trunk prefix
     [InlineData("701 123 45 67", "KZ", "+77011234567")]
     [InlineData("29 000 01 23", "BY", "+375290000123")]
@@ -59,18 +59,26 @@ public sealed class PhoneTests
     [InlineData("809 555 0100", "DO", "+18095550100")]
     [InlineData("1025550100", "US", null)] // area codes start with 2 to 9
     [InlineData("2021550100", "US", null)] // and so do exchange codes
+    [InlineData("11025550100", "US", null)] // with calling code and invalid area code
     [InlineData("202555010", "US", null)]
     [InlineData("12025550100", "", "+12025550100")]
     [InlineData("2025550100", "", "+2025550100")] // without a country, digits are international
     [InlineData("8123456789", "ID", null)] // not Japan (+81)
+    [InlineData("84912345678", "ID", null)] // foreign number without plus is not guessed
     [InlineData("6281200000123", "ID", "+6281200000123")] // the country's own calling code
-    [InlineData("9876543210", "IN", null)] // not Iran (+98)
+    [InlineData("9876543210", "IN", "+919876543210")] // India fixed 10-digit national number, not Iran (+98)
+    [InlineData("9123456789", "IN", "+919123456789")] // India national number starting with 91
     [InlineData("919876543210", "IN", "+919876543210")]
+    [InlineData("9981234567", "IR", "+989981234567")] // Iran fixed 10-digit national number
+    [InlineData("5320000123", "TR", "+905320000123")] // Turkey fixed 10-digit national number
+    [InlineData("612 345 678", "ES", "+34612345678")] // Spain fixed 9-digit national number, not Australia (+61)
+    [InlineData("6123 4567", "ES", null)] // Spain wrong length
     [InlineData("3123456789", "IT", null)] // a country without a rule: not the Netherlands (+31)
     [InlineData("393123456789", "IT", "+393123456789")]
     [InlineData("2471234", "SH", "+2471234")] // a country with two calling codes
     [InlineData("2901234", "SH", "+2901234")]
     [InlineData("07781 123456", "GG", null)]
+    [InlineData("2025550100", "AQ", "+2025550100")] // country without calling code counts as none
     [InlineData("2025550100", "ZZ", "+2025550100")] // a code that names no known country counts as none
     [InlineData("\u06f0\u06f9\u06f1\u06f2 \u06f0\u06f0\u06f0 \u06f0\u06f1\u06f2\u06f3", "IR", "+989120000123")] // Persian
     [InlineData("+\u0662\u0660\u0661\u0660\u0660\u0660\u0660\u0660\u0661\u0662\u0663\u0664", "", "+201000001234")] // Arabic
