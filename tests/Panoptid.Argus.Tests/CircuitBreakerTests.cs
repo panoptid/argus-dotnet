@@ -130,9 +130,14 @@ public sealed class CircuitBreakerTests
         var before = f.Server.RequestCount;
         var burst = Enumerable.Range(0, 50).Select(_ => Task.Run(f.EvaluateAsync)).ToArray();
         await arrived.Task;
-        while (burst.Count(task => task.IsCompleted) < 49)
+        while (true)
         {
-            await Task.WhenAny(burst.Where(task => !task.IsCompleted));
+            var pending = burst.Where(task => !task.IsCompleted).ToArray();
+            if (pending.Length <= 1)
+            {
+                break;
+            }
+            await Task.WhenAny(pending);
         }
         Assert.Equal(before + 1, f.Server.RequestCount);
         release.SetResult();
