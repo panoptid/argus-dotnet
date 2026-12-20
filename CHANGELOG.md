@@ -7,6 +7,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-21
+
 ### Fixed
 
 - An `HttpClient` of your own whose handler ignores the cancellation token, blocks its
@@ -36,10 +38,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - With `DefaultCountryIso`, `DefaultPhoneNormalizer` no longer reads digits without `+` or
   `00` with the calling code of another country: `(202) 555-0100` in the US became `+20…`,
   Egypt. A national number of a country with a fixed length (the North American plan,
-  Russia, Kazakhstan, Belarus) is completed with its calling code; anything else that is
-  neither trunk-prefixed nor led by the country's own code is refused. Such numbers get a
-  different `phone_hash`; the old one belonged to a number in another country. Without a
-  default country nothing changes.
+  Russia, Kazakhstan, India, Spain and ~25 others — aligned with the Go and PHP SDKs) is
+  completed with its calling code; anything else that is neither trunk-prefixed nor led
+  by the country's own code is refused. Such numbers get a different `phone_hash`; the
+  old one belonged to a number in another country. Without a default country nothing
+  changes.
 - `AddArgusClient` builds the client when the host starts, so a missing `IDistributedCache`
   for `AddArgusDistributedCircuitBreaker` stops the start with a message that says what to
   register. `Panoptid.Argus.DependencyInjection` now depends on
@@ -108,5 +111,6 @@ First public release of `Panoptid.Argus`, `Panoptid.Argus.DependencyInjection` a
   `Idempotency-Key` and `event_id` values are replaced by their SHA-256.
 - Responses longer than 1 MiB are refused.
 
-[Unreleased]: https://github.com/panoptid/argus-dotnet/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/panoptid/argus-dotnet/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/panoptid/argus-dotnet/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/panoptid/argus-dotnet/releases/tag/v1.0.0
