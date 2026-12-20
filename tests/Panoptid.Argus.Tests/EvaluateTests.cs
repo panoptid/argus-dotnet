@@ -335,6 +335,10 @@ public sealed class EvaluateTests
     [InlineData(null, 15, TestData.Phone, null, "+1202555", "US")] // never more than seven digits
     [InlineData(null, 0, "+99912345678", null, "+99912", null)] // the prefix is sent without a known country
     [InlineData(null, 0, "+99912345678", "XK", "+99912", "XK")] // the stated country helps when the prefix is unknown
+    [InlineData(null, 7, "+6831234", null, "+683", "NU")] // the last four digits are never sent
+    [InlineData(null, 7, "+68312345", null, "+6831", "NU")]
+    [InlineData(null, 0, "+6831234", null, "+683", "NU")]
+    [InlineData("US", 0, "(202) 555-0100", null, "+12025", "US")] // a national number, not Egypt
     public async Task Phone_attributes(string? defaultCountry, int digits, string phone, string? country, string prefix, string? iso)
     {
         await using var f = await Fixture.StartAsync(Allow, o =>
@@ -498,8 +502,10 @@ public sealed class EvaluateTests
         var request = TestData.FullRequest();
         request.IdempotencyKey = "otp:" + TestData.Phone;
         TestData.AssertNoLeaks(request.ToString());
-        Assert.Contains(TestData.Ip, request.ToString(), StringComparison.Ordinal);
-        Assert.Contains(ArgusSdk.Redacted, request.ToString(), StringComparison.Ordinal);
+        // The IP address of an end user is personal data too.
+        Assert.DoesNotContain(TestData.Ip, request.ToString(), StringComparison.Ordinal);
+        Assert.Contains("IpAddress = " + ArgusSdk.Redacted, request.ToString(), StringComparison.Ordinal);
+        Assert.Contains("IpAddress = ,", new EvaluateRequest().ToString(), StringComparison.Ordinal);
     }
 
     [Fact]

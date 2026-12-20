@@ -166,6 +166,50 @@ public sealed class EventTests
     }
 
     [Fact]
+    public async Task Dropped_reports_are_counted_and_warned_about_once_a_minute()
+    {
+        using var release = new SemaphoreSlim(0);
+        var f = await Fixture.StartAsync(
+            async context =>
+            {
+                await release.WaitAsync();
+                await Accept(context);
+            },
+            o => o.MaxBackgroundEvents = 1);
+        try
+        {
+            var outcome = new OutcomeEvent(OutcomeType.OtpVerify, TestData.DecisionId);
+            Assert.True(f.Client.TryQueueEvent(outcome));
+            for (var i = 0; i < 5; i++)
+            {
+                Assert.False(f.Client.TryQueueEvent(outcome));
+            }
+            Assert.Equal(5, f.Client.DroppedEventCount);
+            Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "dropping one"));
+            Assert.Equal(4, f.Logs.Count(ArgusLogLevel.Debug, "dropping one"));
+            Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "dropped_total=1"));
+
+            f.Clock.Advance(61);
+            Assert.False(f.Client.TryQueueEvent(outcome));
+            Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "dropped_total=6"));
+
+            release.Release();
+            await f.Client.FlushAsync();
+        }
+        finally
+        {
+            await f.DisposeAsync();
+        }
+
+        // A drop after disposal has a warning of its own.
+        Assert.False(f.Client.TryQueueEvent(new OutcomeEvent(OutcomeType.OtpVerify, TestData.DecisionId)));
+        Assert.False(f.Client.TryQueueEvent(new OutcomeEvent(OutcomeType.OtpVerify, TestData.DecisionId)));
+        Assert.Equal(8, f.Client.DroppedEventCount);
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "is disposed"));
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Debug, "is disposed"));
+    }
+
+    [Fact]
     public async Task Disposing_asynchronously_waits_for_background_events()
     {
         await using var f = await Fixture.StartAsync(async context =>

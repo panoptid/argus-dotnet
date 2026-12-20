@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Threading;
 using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Panoptid.Argus;
@@ -23,9 +24,15 @@ public static class ArgusServiceCollectionExtensions
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The options are validated when the host starts. <c>ILogger</c> receives the log records. An
-    /// <see cref="ICircuitBreaker"/>, <see cref="ICircuitBreakerStore"/> or <see cref="IPhoneNormalizer"/>
-    /// in the container replaces the built-in one.
+    /// The options are validated and the client is built when the host starts, so that a mistake stops
+    /// the start rather than the first request. Besides the checks of
+    /// <see cref="ArgusClientOptions.Validate"/>, a time span outside its range is refused, where the
+    /// client alone would clamp it: <c>"300"</c> in a configuration file means 300 days.
+    /// </para>
+    /// <para>
+    /// <c>ILogger</c> receives the log records. An <see cref="ICircuitBreaker"/>,
+    /// <see cref="ICircuitBreakerStore"/> or <see cref="IPhoneNormalizer"/> in the container replaces the
+    /// built-in one.
     /// </para>
     /// <para>
     /// The loggers of <c>IHttpClientFactory</c> are removed, because they write the request URL, and with
@@ -47,6 +54,7 @@ public static class ArgusServiceCollectionExtensions
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<ArgusClientOptions>, ArgusClientOptionsValidator>());
         services.AddOptions<ArgusClientOptions>().ValidateOnStart();
         services.TryAddSingleton<IArgusClient>(CreateClient);
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, ArgusStartupCheck>());
 
         return services
             .AddHttpClient(HttpClientName)
@@ -55,7 +63,8 @@ public static class ArgusServiceCollectionExtensions
             .ConfigurePrimaryHttpMessageHandler(static provider =>
                 ArgusHttpHandler.Create(provider.GetRequiredService<IOptions<ArgusClientOptions>>().Value))
             // A new handler would mean new connections, and a cold connection costs several round trips.
-            // The primary handler picks up DNS changes by itself.
+            // On .NET 8 and newer the primary handler picks up DNS changes by itself; see the README for
+            // .NET Framework.
             .SetHandlerLifetime(Timeout.InfiniteTimeSpan)
             .RemoveAllLoggers()
             // In case somebody adds loggers again.
@@ -94,9 +103,15 @@ public static class ArgusServiceCollectionExtensions
     /// is the right choice for a long-lived service.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// <see cref="IDistributedCache"/> has no atomic increment, so processes that fail at the same moment
     /// may be counted as one. The breaker then opens a little later, never too early. For exact counting
     /// implement <see cref="ICircuitBreakerStore"/> on your cache client.
+    /// </para>
+    /// <para>
+    /// The cache must be registered too: without one the host does not start. While the cache fails,
+    /// each process keeps the state in its own memory for a few seconds at a time.
+    /// </para>
     /// </remarks>
     /// <param name="services">The service collection.</param>
     /// <returns>The same service collection.</returns>
@@ -107,7 +122,10 @@ public static class ArgusServiceCollectionExtensions
             throw new ArgumentNullException(nameof(services));
         }
         services.TryAddSingleton<ICircuitBreakerStore>(static provider =>
-            new DistributedCacheCircuitBreakerStore(provider.GetRequiredService<IDistributedCache>()));
+            new DistributedCacheCircuitBreakerStore(provider.GetService<IDistributedCache>()
+                ?? throw new InvalidOperationException(
+                    "PanoptID Argus: AddArgusDistributedCircuitBreaker() needs an IDistributedCache; register one, "
+                    + "for example with AddStackExchangeRedisCache(), or remove the call to keep the breaker in process memory.")));
         return services;
     }
 

@@ -14,6 +14,12 @@ public static class PhoneNumbers
     private const int MaxPrefixDigits = 7;
 
     /// <summary>
+    /// The trailing digits that are never sent, however short the number: a seven-digit number gives a
+    /// prefix of three digits at most.
+    /// </summary>
+    private const int MinHiddenDigits = 4;
+
+    /// <summary>
     /// Tells whether a text is a strict E.164 number: <c>+</c>, a digit from 1 to 9 and 6 to 14 more
     /// digits.
     /// </summary>
@@ -37,13 +43,27 @@ public static class PhoneNumbers
 
     /// <summary>
     /// Returns <c>+</c> and the first digits of a phone number, the only part of it that is ever sent
-    /// to Argus in clear.
+    /// to Argus in clear. At least the last four digits are always left out, so a short number gives a
+    /// shorter prefix than <paramref name="digits"/> asks for.
     /// </summary>
     /// <param name="e164">The phone number in strict E.164 form.</param>
-    /// <param name="digits">How many digits, clamped to 2 to 7, the range Argus accepts.</param>
-    /// <returns>The prefix, or <see langword="null"/> when the number is not strict E.164.</returns>
-    public static string? GetSafePrefix(string? e164, int digits) =>
-        IsE164(e164) ? e164!.Substring(0, 1 + ClampPrefixDigits(digits)) : null;
+    /// <param name="digits">
+    /// How many digits, clamped to 2 to 7, the range Argus accepts, and to the length of the number less
+    /// four.
+    /// </param>
+    /// <returns>
+    /// The prefix, or <see langword="null"/> when the number is not strict E.164 or fewer than two digits
+    /// would remain.
+    /// </returns>
+    public static string? GetSafePrefix(string? e164, int digits)
+    {
+        if (!IsE164(e164))
+        {
+            return null;
+        }
+        var count = Math.Min(ClampPrefixDigits(digits), e164!.Length - 1 - MinHiddenDigits);
+        return count < MinPrefixDigits ? null : e164.Substring(0, 1 + count);
+    }
 
     /// <summary>
     /// Derives the country from a phone prefix or a whole number, the same way as the Argus server:

@@ -97,6 +97,25 @@ public sealed class DependencyInjectionTests
 #endif
     }
 
+#if !TEST_NETSTANDARD
+    [Fact]
+    public async Task The_connect_timeout_never_exceeds_the_evaluation_timeout()
+    {
+        await using var provider = Provider(services => services.AddArgusClient(o =>
+        {
+            Fill(o);
+            o.ConnectTimeout = TimeSpan.FromSeconds(2);
+            o.EvaluateTimeout = TimeSpan.FromSeconds(1);
+        }));
+        var handler = provider.GetRequiredService<IHttpMessageHandlerFactory>().CreateHandler(ArgusServiceCollectionExtensions.HttpClientName);
+        while (handler is DelegatingHandler outer)
+        {
+            handler = outer.InnerHandler!;
+        }
+        Assert.Equal(TimeSpan.FromSeconds(1), Assert.IsType<SocketsHttpHandler>(handler).ConnectTimeout);
+    }
+#endif
+
     [Fact]
     public async Task The_returned_builder_customizes_the_http_client()
     {
@@ -141,6 +160,82 @@ public sealed class DependencyInjectionTests
         var error = await Assert.ThrowsAsync<OptionsValidationException>(() => host.StartAsync());
         Assert.Contains("PanoptID Argus", error.Message, StringComparison.Ordinal);
         TestData.AssertNoLeaks(error.ToString());
+    }
+
+    /// <summary>
+    /// A bare number in a configuration file is a number of days. The client would clamp it quietly;
+    /// the host refuses to start instead.
+    /// </summary>
+    [Theory]
+    [InlineData("ConnectTimeout", "300")]
+    [InlineData("EvaluateTimeout", "500")]
+    [InlineData("EventsTimeout", "00:00:00.005")]
+    [InlineData("NetIntelTimeout", "00:01:00")]
+    [InlineData("BreakerOpenDuration", "15")]
+    [InlineData("BreakerOpenDuration", "00:00:00.100")]
+    public async Task Absurd_time_spans_stop_the_application_at_start(string name, string value)
+    {
+        using var host = HostWith(new() { [name] = value });
+        var error = await Assert.ThrowsAsync<OptionsValidationException>(() => host.StartAsync());
+        Assert.Contains("PanoptID Argus: " + name + " is ", error.Message, StringComparison.Ordinal);
+        Assert.Contains("means days", error.Message, StringComparison.Ordinal);
+        TestData.AssertNoLeaks(error.ToString());
+    }
+
+    [Theory]
+    [InlineData("0", "00:00:00")]
+    [InlineData("00:00:00.500", "00:00:05")]
+    [InlineData("00:00:10", "01:00:00")]
+    public async Task Sensible_time_spans_start(string timeout, string openDuration)
+    {
+        using var host = HostWith(new()
+        {
+            ["ConnectTimeout"] = timeout,
+            ["EvaluateTimeout"] = timeout,
+            ["EventsTimeout"] = timeout,
+            ["NetIntelTimeout"] = timeout,
+            ["BreakerOpenDuration"] = openDuration,
+        });
+        await host.StartAsync();
+        await host.StopAsync();
+    }
+
+    [Fact]
+    public async Task A_disabled_client_does_not_check_its_time_spans()
+    {
+        using var host = HostWith(new() { ["Disabled"] = "true", ["EvaluateTimeout"] = "300" });
+        await host.StartAsync();
+        await host.StopAsync();
+    }
+
+    [Fact]
+    public async Task The_client_is_built_at_start()
+    {
+        var builder = Host.CreateApplicationBuilder();
+        builder.Logging.ClearProviders();
+        builder.Services.AddArgusDistributedCircuitBreaker();
+        builder.Services.AddArgusClient(Fill);
+        using var host = builder.Build();
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => host.StartAsync());
+        Assert.Contains("IDistributedCache", error.Message, StringComparison.Ordinal);
+
+        builder = Host.CreateApplicationBuilder();
+        builder.Logging.ClearProviders();
+        builder.Services.AddDistributedMemoryCache();
+        builder.Services.AddArgusDistributedCircuitBreaker();
+        builder.Services.AddArgusClient(Fill);
+        builder.Services.AddArgusClient(Fill);
+        using var working = builder.Build();
+        Assert.Single(working.Services.GetServices<IHostedService>(), s => s is ArgusStartupCheck);
+        await working.StartAsync();
+        await working.StopAsync();
+    }
+
+    [Fact]
+    public void The_validator_knows_the_ranges_of_the_client()
+    {
+        Assert.Equal(ArgusClientOptions.MinBreakerOpenDuration, ArgusClientOptionsValidator.MinBreakerOpenDuration);
+        Assert.Equal(ArgusClientOptions.MaxBreakerOpenDuration, ArgusClientOptionsValidator.MaxBreakerOpenDuration);
     }
 
     [Fact]
@@ -221,9 +316,11 @@ public sealed class DependencyInjectionTests
         });
         await using var first = Process();
         await using var second = Process();
+        var client = first.GetRequiredService<IArgusClient>();
         for (var i = 0; i < 5; i++)
         {
-            await first.GetRequiredService<IArgusClient>().EvaluateOtpSendAsync(TestData.FullRequest());
+            await client.EvaluateOtpSendAsync(TestData.FullRequest());
+            await client.FlushAsync(); // the failure reaches the cache in the background
         }
         var decision = await second.GetRequiredService<IArgusClient>().EvaluateOtpSendAsync(TestData.FullRequest());
         Assert.Equal(ArgusReasons.BreakerOpen, decision.FailOpenReason);
@@ -262,6 +359,20 @@ public sealed class DependencyInjectionTests
         var services = new ServiceCollection();
         configure(services);
         return services.BuildServiceProvider(new ServiceProviderOptions { ValidateOnBuild = true, ValidateScopes = true });
+    }
+
+    /// <summary>A host whose options come from an <c>Argus</c> configuration section.</summary>
+    private static IHost HostWith(Dictionary<string, string?> section)
+    {
+        var builder = Host.CreateApplicationBuilder();
+        builder.Logging.ClearProviders();
+        builder.Configuration.AddInMemoryCollection(section
+            .Select(p => new KeyValuePair<string, string?>("Argus:" + p.Key, p.Value))
+            .Append(new("Argus:ApiKey", TestData.ApiKey))
+            .Append(new("Argus:HmacSecret", TestData.HmacSecret)));
+        builder.Services.AddOptions<ArgusClientOptions>().BindConfiguration("Argus");
+        builder.Services.AddArgusClient();
+        return builder.Build();
     }
 
     private static void Fill(ArgusClientOptions options)

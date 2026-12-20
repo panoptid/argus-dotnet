@@ -72,7 +72,7 @@ internal sealed class ArgusTransport : IDisposable
             return request;
         }
 
-        var (response, failure) = await SendAsync(call.Operation, CreateRequest, call.IsRepeatable, call.Timeout, cancellationToken)
+        var (response, failure) = await SendAsync(call.Operation, CreateRequest, call.IsRepeatable, call.Timeout, call.Remaining(), cancellationToken)
             .ConfigureAwait(false);
         if (failure is not null)
         {
@@ -96,6 +96,7 @@ internal sealed class ArgusTransport : IDisposable
             operation,
             () => new HttpRequestMessage(HttpMethod.Get, new Uri(_baseUrl + path)),
             repeatable: false,
+            timeout,
             timeout,
             cancellationToken).ConfigureAwait(false);
         var duration = Elapsed(started);
@@ -133,27 +134,45 @@ internal sealed class ArgusTransport : IDisposable
         return delay < shortest ? shortest : delay > StoreCircuitBreaker.MaxRetryAfter ? StoreCircuitBreaker.MaxRetryAfter : delay;
     }
 
-    /// <summary>Sends a request and reads the whole response.</summary>
+    /// <summary>
+    /// Sends a request and reads the whole response, and gives up at the deadline even when the handler
+    /// ignores its cancellation token.
+    /// </summary>
+    /// <param name="operation">The value of <see cref="ArgusException.Operation"/>.</param>
+    /// <param name="createRequest">Creates the request, once for every attempt.</param>
+    /// <param name="repeatable">Whether a lost connection may be answered with one more attempt.</param>
+    /// <param name="timeout">The configured timeout, which decides whether a cancellation counts against Argus.</param>
+    /// <param name="budget">How long the exchange may take.</param>
+    /// <param name="cancellationToken">The token of the caller.</param>
     private async Task<(Response Response, ArgusException? Failure)> SendAsync(
         string operation,
         Func<HttpRequestMessage> createRequest,
         bool repeatable,
         TimeSpan timeout,
+        TimeSpan budget,
         CancellationToken cancellationToken)
     {
         var started = Stopwatch.GetTimestamp();
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(timeout);
+        var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task? abandoned = null;
         try
         {
+            deadline.CancelAfter(budget);
             while (true)
             {
-                using var request = createRequest();
+                deadline.Token.ThrowIfCancellationRequested();
+                var exchange = StartExchange(operation, createRequest(), deadline.Token);
                 try
                 {
-                    return await SendOnceAsync(operation, request, deadline.Token).ConfigureAwait(false);
+                    if (!await Deadline.WaitAsync(exchange, deadline.Token).ConfigureAwait(false))
+                    {
+                        // The handler ignores the token. Whatever it answers later is thrown away.
+                        abandoned = exchange;
+                        throw new OperationCanceledException(deadline.Token);
+                    }
+                    return await exchange.ConfigureAwait(false);
                 }
-                catch (HttpRequestException e) when (repeatable && e.InnerException is IOException && !deadline.IsCancellationRequested)
+                catch (HttpRequestException e) when (repeatable && IsConnectionLoss(e) && !deadline.IsCancellationRequested)
                 {
                     // The race every connection pool has: the server closed the idle connection just as
                     // this request went out on it. .NET does not repeat a request with a body by itself.
@@ -165,13 +184,67 @@ internal sealed class ArgusTransport : IDisposable
         {
             return (default, Failed(operation, e, Elapsed(started), timeout, deadline.IsCancellationRequested, cancellationToken));
         }
+        finally
+        {
+            if (abandoned is null)
+            {
+                deadline.Dispose();
+            }
+            else
+            {
+                // The handler may still look at the token.
+                Deadline.Abandon(abandoned, deadline);
+            }
+        }
     }
 
+    /// <summary>
+    /// Starts one exchange. A handler of the caller's runs on a thread of its own, because it may block
+    /// before it returns a task, and the deadline must hold all the same.
+    /// </summary>
+    private Task<(Response Response, ArgusException? Failure)> StartExchange(
+        string operation,
+        HttpRequestMessage request,
+        CancellationToken cancellationToken) =>
+        _ownsHttp
+            ? SendOnceAsync(operation, request, cancellationToken)
+            : Task.Run(() => SendOnceAsync(operation, request, cancellationToken), CancellationToken.None);
+
+    /// <summary>
+    /// Tells a connection that was lost under the request from a failure to connect at all. The cause
+    /// may be wrapped more than once: in an <see cref="IOException"/> on .NET, in a
+    /// <see cref="WebException"/> on .NET Framework.
+    /// </summary>
+    internal static bool IsConnectionLoss(HttpRequestException exception)
+    {
+        for (var e = exception.InnerException; e is not null; e = e.InnerException)
+        {
+            switch (e)
+            {
+                case IOException:
+                    return true;
+                case WebException web:
+                    return web.Status is not (WebExceptionStatus.NameResolutionFailure
+                        or WebExceptionStatus.ProxyNameResolutionFailure
+                        or WebExceptionStatus.ConnectFailure
+                        or WebExceptionStatus.TrustFailure
+                        or WebExceptionStatus.SecureChannelFailure
+                        or WebExceptionStatus.Timeout
+                        or WebExceptionStatus.RequestCanceled);
+                default:
+                    break;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>Sends a request, which it disposes, and reads the whole response.</summary>
     private async Task<(Response Response, ArgusException? Failure)> SendOnceAsync(
         string operation,
         HttpRequestMessage request,
         CancellationToken cancellationToken)
     {
+        using var owned = request;
         request.Headers.TryAddWithoutValidation("User-Agent", ArgusSdk.UserAgent);
         // .NET Framework would otherwise wait for a "100 Continue" before it sends the body.
         request.Headers.ExpectContinue = false;
@@ -183,6 +256,8 @@ internal sealed class ArgusTransport : IDisposable
         using var response = await _http
             .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
             .ConfigureAwait(false);
+        // An answer that comes after the deadline is released at once.
+        cancellationToken.ThrowIfCancellationRequested();
         if (response.RequestMessage?.RequestUri is { } answered && answered != target)
         {
             return (default, new ArgusException(

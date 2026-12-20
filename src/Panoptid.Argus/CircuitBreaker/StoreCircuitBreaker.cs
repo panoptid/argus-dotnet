@@ -29,8 +29,8 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
     internal static readonly TimeSpan FailureWindow = TimeSpan.FromMinutes(1);
 
     /// <summary>
-    /// Limit for each store operation, so that a slow shared cache cannot use up the time budget of an
-    /// evaluation.
+    /// The longest limit for each operation of a shared store, so that a slow cache cannot use up the time
+    /// budget of an evaluation. It is shorter when a quarter of the shortest call timeout is shorter.
     /// </summary>
     internal static readonly TimeSpan StoreTimeout = TimeSpan.FromMilliseconds(50);
 
@@ -51,15 +51,22 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
     /// </summary>
     private int _dirty;
 
-    /// <summary>1 while the store keeps failing. Only the first failure is a warning.</summary>
-    private int _storeDown;
-
     /// <summary>
     /// The end of the last open period reported as a warning, so that skipped calls do not flood the
     /// log.
     /// </summary>
     private long _announced;
 
+    /// <summary>Creates a breaker.</summary>
+    /// <param name="store">
+    /// Process memory, or a shared store wrapped in a <see cref="ResilientCircuitBreakerStore"/>: the
+    /// breaker relies on it to be fast and to never throw.
+    /// </param>
+    /// <param name="key">Identifies the endpoint and the API key.</param>
+    /// <param name="threshold">The consecutive failures that open the breaker.</param>
+    /// <param name="openFor">How long it stays open.</param>
+    /// <param name="clock">Supplies the current time.</param>
+    /// <param name="log">Receives the state changes.</param>
     public StoreCircuitBreaker(
         ICircuitBreakerStore store,
         string key,
@@ -85,15 +92,8 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
 
     public async ValueTask<CircuitBreakerPermit> AcquireAsync(CancellationToken cancellationToken)
     {
-        var (loaded, state) = await RunAsync(token => _store.LoadAsync(_key, token)).ConfigureAwait(false);
-        if (!loaded)
-        {
-            return CircuitBreakerPermit.Allowed;
-        }
-
-        var remaining = state.OpenUntil - _clock();
-        // An open period longer than any the SDK sets means that the clock was set back meanwhile.
-        if (remaining > TimeSpan.Zero && remaining <= _longestOpenPeriod)
+        var state = await _store.LoadAsync(_key, CancellationToken.None).ConfigureAwait(false);
+        if (IsOpen(state))
         {
             AnnounceSkip(state.OpenUntil);
             return CircuitBreakerPermit.Denied;
@@ -141,7 +141,7 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
     {
         if (Interlocked.Exchange(ref _dirty, 0) == 1 || isProbe)
         {
-            await RunAsync(token => _store.ClearFailuresAsync(_key, token)).ConfigureAwait(false);
+            await _store.ClearFailuresAsync(_key, CancellationToken.None).ConfigureAwait(false);
         }
         if (isProbe)
         {
@@ -155,31 +155,42 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
         var failures = _threshold; // a failed probe opens the breaker again at once
         if (!isProbe)
         {
-            var (counted, count) = await RunAsync(token => _store.AddFailureAsync(_key, FailureWindow, token)).ConfigureAwait(false);
-            if (!counted)
+            failures = await _store.AddFailureAsync(_key, FailureWindow, CancellationToken.None).ConfigureAwait(false);
+            if (failures < _threshold)
             {
                 return;
             }
-            failures = count;
+            // Above the threshold the breaker is normally open already, and this call was in flight. It
+            // is not when opening it failed or its open period ended meanwhile.
+            if (failures > _threshold && IsOpen(await _store.LoadAsync(_key, CancellationToken.None).ConfigureAwait(false)))
+            {
+                return;
+            }
         }
-        // Above the threshold the breaker is open already: this call was in flight.
-        if (failures == _threshold)
-        {
-            await OpenAsync(_openFor).ConfigureAwait(false);
-            _log.Log(
-                ArgusLogLevel.Warning,
-                "argus: circuit breaker opened, calls fail open without reaching Argus",
-                ("consecutive_failures", failures),
-                ("open_for", _openFor));
-        }
+        await OpenAsync(_openFor).ConfigureAwait(false);
+        _log.Log(
+            ArgusLogLevel.Warning,
+            "argus: circuit breaker opened, calls fail open without reaching Argus",
+            ("consecutive_failures", failures),
+            ("open_for", _openFor));
     }
 
     /// <summary>Opens the breaker, whatever the number of failures.</summary>
     private async ValueTask OpenAsync(TimeSpan openFor)
     {
         var state = new CircuitBreakerState(_threshold, _clock() + openFor);
-        await RunAsync(token => _store.OpenAsync(_key, state, openFor + FailureWindow, token)).ConfigureAwait(false);
+        await _store.OpenAsync(_key, state, openFor + FailureWindow, CancellationToken.None).ConfigureAwait(false);
         Volatile.Write(ref _dirty, 1);
+    }
+
+    /// <summary>
+    /// Tells whether the breaker is open. An open period longer than any the SDK sets means that the
+    /// clock was set back meanwhile, and does not count.
+    /// </summary>
+    private bool IsOpen(CircuitBreakerState state)
+    {
+        var remaining = state.OpenUntil - _clock();
+        return remaining > TimeSpan.Zero && remaining <= _longestOpenPeriod;
     }
 
     private void AnnounceSkip(DateTimeOffset until)
@@ -189,72 +200,5 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
             first ? ArgusLogLevel.Warning : ArgusLogLevel.Debug,
             "argus: circuit breaker is open, failing open",
             ("open_until", until));
-    }
-
-    private async ValueTask RunAsync(Func<CancellationToken, ValueTask> operation) =>
-        await RunAsync(async token =>
-        {
-            await operation(token).ConfigureAwait(false);
-            return true;
-        }).ConfigureAwait(false);
-
-    /// <summary>
-    /// Runs one store operation with a short deadline of its own and tells whether it succeeded. The
-    /// deadline does not depend on the call's token: recording a timeout must work after that token was
-    /// canceled.
-    /// </summary>
-    private async ValueTask<(bool Succeeded, T Value)> RunAsync<T>(Func<CancellationToken, ValueTask<T>> operation)
-    {
-        try
-        {
-            T value;
-            if (_store is InMemoryCircuitBreakerStore)
-            {
-                value = await operation(CancellationToken.None).ConfigureAwait(false);
-            }
-            else
-            {
-                using var deadline = new CancellationTokenSource(StoreTimeout);
-                value = await WithDeadlineAsync(operation(deadline.Token), deadline.Token).ConfigureAwait(false);
-            }
-            Volatile.Write(ref _storeDown, 0);
-            return (true, value);
-        }
-        catch (Exception e)
-        {
-            _log.Log(
-                Interlocked.Exchange(ref _storeDown, 1) == 0 ? ArgusLogLevel.Warning : ArgusLogLevel.Debug,
-                "argus: breaker store failed, circuit breaker state may be lost",
-                ("error", _log.Redactor.Redact(e.Message)));
-            return (false, default!);
-        }
-    }
-
-    /// <summary>
-    /// Stops waiting at the deadline even when the operation ignores its token, as most cache clients do
-    /// once a command is on the wire.
-    /// </summary>
-    private static async ValueTask<T> WithDeadlineAsync<T>(ValueTask<T> operation, CancellationToken deadline)
-    {
-        if (operation.IsCompleted)
-        {
-            return await operation.ConfigureAwait(false);
-        }
-        var pending = operation.AsTask();
-        var expired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using (deadline.Register(() => expired.TrySetResult(true)))
-        {
-            if (await Task.WhenAny(pending, expired.Task).ConfigureAwait(false) != pending)
-            {
-                // Nobody will look at the result any more; an exception must not go unobserved.
-                _ = pending.ContinueWith(
-                    static t => _ = t.Exception,
-                    CancellationToken.None,
-                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
-                throw new TimeoutException($"no answer within {StoreTimeout.TotalMilliseconds} ms");
-            }
-        }
-        return await pending.ConfigureAwait(false);
     }
 }

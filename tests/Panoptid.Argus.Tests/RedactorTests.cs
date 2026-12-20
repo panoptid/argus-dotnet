@@ -15,6 +15,26 @@ public sealed class RedactorTests
     [InlineData("call +12025550100 now", "call ***REDACTED*** now")]
     [InlineData("line\r\nbreak", "line  break")]
     [InlineData("status 503", "status 503")]
+    // Phone numbers as people write them.
+    [InlineData("call +62 812-0000-0123 now", "call ***REDACTED*** now")]
+    [InlineData("call +62.812.0000.0123 now", "call ***REDACTED*** now")]
+    [InlineData("call +1 (202) 555-0100 now", "call ***REDACTED*** now")]
+    [InlineData("call (202) 555-0100 now", "call ***REDACTED*** now")]
+    [InlineData("call 8 (900) 000-01-23 now", "call ***REDACTED*** now")]
+    [InlineData("call 0812 0000 0123 now", "call ***REDACTED*** now")]
+    [InlineData("call +683 1234 now", "call ***REDACTED*** now")]
+    [InlineData("call 0812\t0000\t0123 now", "call ***REDACTED*** now")]
+    [InlineData("call 0812\u20130000\u20130123 now", "call ***REDACTED*** now")]
+    [InlineData("%2B6281200000123", "%2B***REDACTED***")]
+    // What diagnostics need stays.
+    [InlineData("Connection refused (127.0.0.1:41234)", "Connection refused (127.0.0.1:41234)")]
+    [InlineData("no route to 203.0.113.42:443", "no route to 203.0.113.42:443")]
+    [InlineData("occurred_at 2026-12-20T12:00:00.000Z is out of range", "occurred_at 2026-12-20T12:00:00.000Z is out of range")]
+    [InlineData("at 2026-12-20 12:00:00 UTC", "at 2026-12-20 12:00:00 UTC")]
+    [InlineData("1048576 bytes in 00:00:10.5", "1048576 bytes in 00:00:10.5")]
+    [InlineData("argus-dotnet/1.0.0 on .NET 10.0.1", "argus-dotnet/1.0.0 on .NET 10.0.1")]
+    [InlineData("decision 019b8a14-c210-7d3e-8b1a-4f9e2c1108ab", "decision 019b8a14-c210-7d3e-8b1a-4f9e2c1108ab")]
+    [InlineData("UTC+05:30", "UTC+05:30")]
     public void Secrets_tokens_and_long_numbers_are_masked(string text, string expected) =>
         Assert.Equal(expected, Redactor.Redact(text));
 
@@ -35,5 +55,9 @@ public sealed class RedactorTests
         Assert.Null(Redactor.Vet(new InvalidOperationException("outer", new TimeoutException("key s3cret"))));
         Assert.Null(Redactor.Vet(new InvalidOperationException("Authorization: Bearer abc")));
         Assert.Null(Redactor.Vet(new InvalidOperationException("outer", new TimeoutException("+12025550100"))));
+        Assert.Null(Redactor.Vet(new InvalidOperationException("outer", new TimeoutException("dialing (202) 555-0100"))));
+        Assert.Null(Redactor.Vet(new InvalidOperationException("number +62 812\n0000 0123")));
+        var connection = new System.Net.Http.HttpRequestException("Connection refused (127.0.0.1:41234)");
+        Assert.Same(connection, Redactor.Vet(connection));
     }
 }

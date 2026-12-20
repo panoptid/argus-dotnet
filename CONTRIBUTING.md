@@ -47,7 +47,7 @@ build otherwise.
   body. An IP address is sent, but never logged.
 - Send only fields defined by the API contract. The server rejects unknown ones.
 
-**Public repository hygiene.** `RepositoryHygieneTests` checks every file:
+**Public repository hygiene.** `RepositoryHygieneTests` checks every file git tracks:
 
 - endpoints are `https://api.panoptid.online`, `*.example.com` or loopback;
 - IP addresses come from the documentation ranges `192.0.2.0/24`, `198.51.100.0/24`,
@@ -93,10 +93,14 @@ new golden vectors in the tests, in `argus-doctor` and in the README.
 
 Set `VersionPrefix` in `Directory.Build.props` and `ArgusSdk.Version`, which a test
 compares, date the changelog entry, merge, then push the annotated tag `vX.Y.Z`. Pushing
-a `v*` tag triggers the **Publish to NuGet** GitHub Actions workflow (which can also be
-triggered manually via `workflow_dispatch`), builds, tests, packs, and pushes all three
-packages and symbols to NuGet.org via NuGet Trusted Publishing (`NuGet/login` OIDC with
-the `NUGET_USER` repository secret — no static NuGet API key required).
+a `v*` tag triggers the **Publish to NuGet** GitHub Actions workflow, which can also be
+triggered manually via `workflow_dispatch`. Its `build` job builds, tests and packs without
+any publishing permission and uploads the packages. Its `publish` job, the only one allowed
+an OIDC token, checks that the commit is on `master`, downloads exactly those packages and
+pushes all three with their symbols to NuGet.org through NuGet Trusted Publishing
+(`NuGet/login` with the `NUGET_USER` repository secret, no static NuGet API key). Tag the
+merged commit: a tag on a commit outside `master` is refused. The Trusted Publishing policy
+names no environment, so the job must not declare one.
 
 ## Reporting bugs
 

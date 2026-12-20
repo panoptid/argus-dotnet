@@ -284,32 +284,41 @@ public sealed class CircuitBreakerTests
         await using var b = Client(TestData.ApiKey);
         await using var otherKey = Client("another-key");
 
+        // A decision does not wait for a shared store to record its outcome; FlushAsync does.
+        static async Task ExpectSettledAsync(Fixture f, string? reason, bool reached)
+        {
+            await f.ExpectAsync(reason, reached);
+            await f.Client.FlushAsync();
+        }
+
         for (var i = 0; i < 3; i++)
         {
-            await a.ExpectAsync("http_503", reached: true);
+            await ExpectSettledAsync(a, "http_503", reached: true);
         }
         for (var i = 0; i < 2; i++)
         {
-            await b.ExpectAsync("http_503", reached: true);
+            await ExpectSettledAsync(b, "http_503", reached: true);
         }
-        await a.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
-        await b.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
-        await otherKey.ExpectAsync("http_503", reached: true);
+        await ExpectSettledAsync(a, ArgusReasons.BreakerOpen, reached: false);
+        await ExpectSettledAsync(b, ArgusReasons.BreakerOpen, reached: false);
+        await ExpectSettledAsync(otherKey, "http_503", reached: true);
 
         server.Respond(Allow);
         clock.Advance(OpenDuration);
-        await b.ExpectAsync(null, reached: true);
-        await a.ExpectAsync(null, reached: true);
+        await ExpectSettledAsync(b, null, reached: true);
+        await ExpectSettledAsync(a, null, reached: true);
         Assert.Equal(2, store.Keys.Count);
         Assert.All(store.Keys.Keys, key => Assert.Matches("^argus:breaker:[0-9a-f]{24}$", key));
 
         // Healthy traffic costs one store operation per call, not two.
         await a.EvaluateAsync();
+        await a.Client.FlushAsync();
         var (loads, clears) = (store.Loads, store.Clears);
         for (var i = 0; i < 10; i++)
         {
             await a.EvaluateAsync();
         }
+        await a.Client.FlushAsync();
         Assert.Equal((10, 0), (store.Loads - loads, store.Clears - clears));
     }
 
@@ -327,6 +336,7 @@ public sealed class CircuitBreakerTests
     [InlineData("fail")]
     [InlineData("hang")]
     [InlineData("ignore the token")]
+    [InlineData("block")]
     public async Task A_broken_store_never_stops_evaluations(string mode)
     {
         await using var f = await Fixture.StartAsync(Allow, replace: d => d.CircuitBreakerStore = new BrokenStore(mode));
@@ -340,6 +350,159 @@ public sealed class CircuitBreakerTests
         Assert.True(started.Elapsed < TimeSpan.FromSeconds(5), $"a broken store cost {started.Elapsed}");
         Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "breaker store failed"));
         TestData.AssertNoLeaks(f.Logs.ToString());
+    }
+
+    /// <summary>
+    /// Redis and Argus failing together must still open the breaker, and a store that is down must not
+    /// cost a deadline on every call.
+    /// </summary>
+    [Theory]
+    [InlineData("throw")]
+    [InlineData("fail")]
+    [InlineData("hang")]
+    [InlineData("ignore the token")]
+    [InlineData("block")]
+    public async Task A_store_that_is_down_is_left_alone_and_the_breaker_still_opens(string mode)
+    {
+        var store = new BrokenStore(mode);
+        await using var f = await Fixture.StartAsync(Fail, o => o.BreakerFailureThreshold = 2, d => d.CircuitBreakerStore = store);
+        var started = Stopwatch.StartNew();
+        for (var i = 0; i < 2; i++)
+        {
+            await f.ExpectAsync("http_503", reached: true);
+            await f.Client.FlushAsync();
+        }
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+        Assert.Equal(1, store.Calls); // the first operation found the store down, the others left it alone
+        Assert.True(started.Elapsed < TimeSpan.FromSeconds(5), $"a broken store cost {started.Elapsed}");
+
+        // After the cool-down a single operation tries the store again; the open period still holds.
+        f.Clock.Advance(ResilientCircuitBreakerStore.CoolDown);
+        await Task.WhenAll(Enumerable.Range(0, 10).Select(_ => f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false)));
+        Assert.Equal(2, store.Calls);
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "breaker store failed"));
+
+        // So does the half-open state.
+        f.Clock.Advance(OpenDuration);
+        f.Server.Respond(Allow);
+        await f.ExpectAsync(null, reached: true);
+        await f.Client.FlushAsync();
+        await f.ExpectAsync(null, reached: true);
+        TestData.AssertNoLeaks(f.Logs.ToString());
+    }
+
+    [Fact]
+    public async Task What_this_process_learned_while_the_store_was_down_still_counts()
+    {
+        var store = new FlakyStore(new InMemoryCircuitBreakerStore(() => DateTimeOffset.UnixEpoch)) { Down = true };
+        await using var f = await Fixture.StartAsync(Fail, o => o.BreakerFailureThreshold = 2, d => d.CircuitBreakerStore = store);
+        for (var i = 0; i < 2; i++)
+        {
+            await f.ExpectAsync("http_503", reached: true);
+            await f.Client.FlushAsync();
+        }
+
+        // The store is back, and knows nothing of the open period.
+        store.Down = false;
+        f.Clock.Advance(ResilientCircuitBreakerStore.CoolDown);
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+        await f.Client.FlushAsync();
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Information, "answers again"));
+
+        // Nor of the failures, which make the next call a probe.
+        f.Clock.Advance(OpenDuration);
+        f.Server.Respond(Allow);
+        await f.ExpectAsync(null, reached: true);
+        await f.Client.FlushAsync();
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Information, "recovered"));
+        await f.ExpectAsync(null, reached: true);
+    }
+
+    /// <summary>Another process counted the failure that reached the threshold, and stopped before it opened the breaker.</summary>
+    [Fact]
+    public async Task A_lost_open_period_is_opened_again()
+    {
+        var shared = new InMemoryCircuitBreakerStore(() => DateTimeOffset.UnixEpoch);
+        var store = new SharedStore(shared);
+        await using var f = await Fixture.StartAsync(Allow, o => o.BreakerFailureThreshold = 2, d => d.CircuitBreakerStore = store);
+        await f.ExpectAsync(null, reached: true);
+        var key = Assert.Single(store.Keys.Keys);
+
+        await shared.AddFailureAsync(key, StoreCircuitBreaker.FailureWindow, default);
+        f.Server.Respond(async context =>
+        {
+            await shared.AddFailureAsync(key, StoreCircuitBreaker.FailureWindow, default); // the other process
+            await Fail(context);
+        });
+        await f.ExpectAsync("http_503", reached: true);
+        await f.Client.FlushAsync();
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "circuit breaker opened"));
+    }
+
+    /// <summary>Calls that were in flight when the breaker opened neither extend it nor log it again.</summary>
+    [Fact]
+    public async Task Failures_in_flight_do_not_open_it_again()
+    {
+        await using var f = await Fixture.StartAsync(Fail, o => o.BreakerFailureThreshold = 2);
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Server.Respond(async context =>
+        {
+            arrived.TrySetResult();
+            await release.Task;
+            await Fail(context);
+        });
+        var slow = f.EvaluateAsync();
+        await arrived.Task;
+        f.Server.Respond(Fail);
+        await f.ExpectAsync("http_503", reached: true);
+        await f.ExpectAsync("http_503", reached: true);
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+
+        f.Clock.Advance(OpenDuration - TimeSpan.FromSeconds(1));
+        release.SetResult();
+        Assert.Equal("http_503", (await slow).FailOpenReason);
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "circuit breaker opened"));
+        f.Server.Respond(Allow);
+        f.Clock.Advance(TimeSpan.FromSeconds(1));
+        await f.ExpectAsync(null, reached: true);
+    }
+
+    [Fact]
+    public async Task A_slow_report_does_not_delay_the_decision()
+    {
+        var breaker = new GatedBreaker();
+        await using var f = await Fixture.StartAsync(Allow, replace: d => d.CircuitBreaker = breaker);
+        var decision = await f.EvaluateAsync();
+        Assert.False(decision.FailOpen);
+        Assert.Equal(1, breaker.Reports);
+
+        var flush = f.Client.FlushAsync();
+        await Task.Delay(50);
+        Assert.False(flush.IsCompleted, "FlushAsync must wait for the report");
+        breaker.Release(new InvalidOperationException("the report failed"));
+        await flush;
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Error, "circuit breaker"));
+    }
+
+    [Fact]
+    public async Task A_report_that_never_ends_does_not_keep_the_client_from_closing()
+    {
+        var breaker = new GatedBreaker();
+        var f = await Fixture.StartAsync(Allow, replace: d => d.CircuitBreaker = breaker);
+        try
+        {
+            await f.EvaluateAsync();
+            var started = Stopwatch.StartNew();
+            await f.Client.DisposeAsync();
+            Assert.InRange(started.Elapsed, ArgusClient.BreakerReportFlushTimeout - TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            breaker.Release(null);
+            await f.DisposeAsync();
+        }
     }
 
     [Fact]
@@ -471,8 +634,11 @@ public sealed class CircuitBreakerTests
     private sealed class BrokenStore : ICircuitBreakerStore
     {
         private readonly string _mode;
+        private int _calls;
 
         public BrokenStore(string mode) => _mode = mode;
+
+        public int Calls => Volatile.Read(ref _calls);
 
         public async ValueTask<CircuitBreakerState> LoadAsync(string key, CancellationToken cancellationToken)
         {
@@ -491,13 +657,81 @@ public sealed class CircuitBreakerTests
         public ValueTask OpenAsync(string key, CircuitBreakerState state, TimeSpan timeToLive, CancellationToken cancellationToken) =>
             new(BreakAsync(cancellationToken));
 
-        private Task BreakAsync(CancellationToken cancellationToken) => _mode switch
+        private Task BreakAsync(CancellationToken cancellationToken)
         {
-            "throw" => throw new InvalidOperationException("AUTH " + TestData.ApiKey),
-            "fail" => Task.FromException(new InvalidOperationException("AUTH " + TestData.ApiKey)),
-            "hang" => Task.Delay(Timeout.Infinite, cancellationToken),
-            _ => Task.Delay(Timeout.Infinite, CancellationToken.None),
-        };
+            Interlocked.Increment(ref _calls);
+            switch (_mode)
+            {
+                case "throw":
+                    throw new InvalidOperationException("AUTH " + TestData.ApiKey);
+                case "fail":
+                    return Task.FromException(new InvalidOperationException("AUTH " + TestData.ApiKey));
+                case "hang":
+                    return Task.Delay(Timeout.Infinite, cancellationToken);
+                case "block":
+                    // A synchronous cache client that waits for a connection.
+                    Thread.Sleep(2000);
+                    return Task.CompletedTask;
+                default:
+                    return Task.Delay(Timeout.Infinite, CancellationToken.None);
+            }
+        }
+    }
+
+    /// <summary>A shared store that can be switched off.</summary>
+    private sealed class FlakyStore : ICircuitBreakerStore
+    {
+        private readonly InMemoryCircuitBreakerStore _store;
+        private volatile bool _down;
+
+        public FlakyStore(InMemoryCircuitBreakerStore store) => _store = store;
+
+        public bool Down
+        {
+            get => _down;
+            set => _down = value;
+        }
+
+        public ValueTask<CircuitBreakerState> LoadAsync(string key, CancellationToken cancellationToken) =>
+            Down ? throw new InvalidOperationException("down") : _store.LoadAsync(key, cancellationToken);
+
+        public ValueTask<int> AddFailureAsync(string key, TimeSpan timeToLive, CancellationToken cancellationToken) =>
+            Down ? throw new InvalidOperationException("down") : _store.AddFailureAsync(key, timeToLive, cancellationToken);
+
+        public ValueTask ClearFailuresAsync(string key, CancellationToken cancellationToken) =>
+            Down ? throw new InvalidOperationException("down") : _store.ClearFailuresAsync(key, cancellationToken);
+
+        public ValueTask OpenAsync(string key, CircuitBreakerState state, TimeSpan timeToLive, CancellationToken cancellationToken) =>
+            Down ? throw new InvalidOperationException("down") : _store.OpenAsync(key, state, timeToLive, cancellationToken);
+    }
+
+    /// <summary>A breaker whose reports end when the test says so.</summary>
+    private sealed class GatedBreaker : ICircuitBreaker
+    {
+        private readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _reports;
+
+        public int Reports => Volatile.Read(ref _reports);
+
+        public ValueTask<CircuitBreakerPermit> AcquireAsync(CancellationToken cancellationToken) => new(CircuitBreakerPermit.Allowed);
+
+        public ValueTask ReportAsync(CircuitBreakerPermit permit, CircuitBreakerOutcome outcome)
+        {
+            Interlocked.Increment(ref _reports);
+            return new ValueTask(_gate.Task);
+        }
+
+        public void Release(Exception? failure)
+        {
+            if (failure is null)
+            {
+                _gate.TrySetResult();
+            }
+            else
+            {
+                _gate.TrySetException(failure);
+            }
+        }
     }
 
     private sealed class RecordingBreaker : ICircuitBreaker

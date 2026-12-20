@@ -163,18 +163,17 @@ public sealed class ArgusClientOptions
         MaxBackgroundEvents,
         Disabled);
 
+    /// <summary>The shortest <see cref="BreakerOpenDuration"/>, 1 s.</summary>
+    internal static TimeSpan MinBreakerOpenDuration { get; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>The longest <see cref="BreakerOpenDuration"/>, 1 h.</summary>
+    internal static TimeSpan MaxBreakerOpenDuration { get; } = TimeSpan.FromHours(1);
+
     /// <summary>Returns a copy with every default applied and every bound enforced.</summary>
+    /// <exception cref="ArgusConfigurationException">A setting is missing or not valid.</exception>
     internal ArgusClientOptions Normalized()
     {
-        var o = (ArgusClientOptions)MemberwiseClone();
-        o.PhonePrefixDigits = PhoneNumbers.ClampPrefixDigits(OrDefault(PhonePrefixDigits, DefaultPhonePrefixDigits));
-        o.EvaluateTimeout = ClampTimeout(EvaluateTimeout, DefaultEvaluateTimeout);
-        o.ConnectTimeout = Min(ClampTimeout(ConnectTimeout, DefaultConnectTimeout), o.EvaluateTimeout);
-        o.EventsTimeout = ClampTimeout(EventsTimeout, DefaultEventsTimeout);
-        o.NetIntelTimeout = ClampTimeout(NetIntelTimeout, DefaultNetIntelTimeout);
-        o.BreakerFailureThreshold = Math.Min(OrDefault(BreakerFailureThreshold, DefaultBreakerFailureThreshold), 1000);
-        o.BreakerOpenDuration = Min(Max(OrDefault(BreakerOpenDuration, DefaultBreakerOpenDuration), TimeSpan.FromSeconds(1)), TimeSpan.FromHours(1));
-        o.MaxBackgroundEvents = Math.Min(OrDefault(MaxBackgroundEvents, DefaultMaxBackgroundEvents), 100_000);
+        var o = Clamped();
         o.ApiKey = (ApiKey ?? string.Empty).Trim();
         o.HmacSecret = HmacSecret ?? string.Empty;
         o.HmacKeyVersion = string.IsNullOrEmpty(HmacKeyVersion) ? DefaultHmacKeyVersion : HmacKeyVersion;
@@ -215,6 +214,28 @@ public sealed class ArgusClientOptions
         }
         return o;
     }
+
+    /// <summary>
+    /// Returns a copy with the defaults and bounds of the numbers and time spans applied, without
+    /// validating anything else. <see cref="ArgusHttpHandler.Create"/> uses it, so that the handler
+    /// gets the same timeouts as the client.
+    /// </summary>
+    internal ArgusClientOptions Clamped()
+    {
+        var o = (ArgusClientOptions)MemberwiseClone();
+        o.PhonePrefixDigits = PhoneNumbers.ClampPrefixDigits(OrDefault(PhonePrefixDigits, DefaultPhonePrefixDigits));
+        o.EvaluateTimeout = ClampTimeout(EvaluateTimeout, DefaultEvaluateTimeout);
+        o.ConnectTimeout = Min(ClampTimeout(ConnectTimeout, DefaultConnectTimeout), o.EvaluateTimeout);
+        o.EventsTimeout = ClampTimeout(EventsTimeout, DefaultEventsTimeout);
+        o.NetIntelTimeout = ClampTimeout(NetIntelTimeout, DefaultNetIntelTimeout);
+        o.BreakerFailureThreshold = Math.Min(OrDefault(BreakerFailureThreshold, DefaultBreakerFailureThreshold), 1000);
+        o.BreakerOpenDuration = Min(Max(OrDefault(BreakerOpenDuration, DefaultBreakerOpenDuration), MinBreakerOpenDuration), MaxBreakerOpenDuration);
+        o.MaxBackgroundEvents = Math.Min(OrDefault(MaxBackgroundEvents, DefaultMaxBackgroundEvents), 100_000);
+        return o;
+    }
+
+    /// <summary>The shortest of the call timeouts, after clamping.</summary>
+    internal TimeSpan ShortestCallTimeout() => Min(Min(EvaluateTimeout, EventsTimeout), NetIntelTimeout);
 
     /// <summary>Returns a copy without the secrets.</summary>
     internal ArgusClientOptions Masked()

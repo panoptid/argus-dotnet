@@ -21,13 +21,16 @@ public static class ArgusHttpHandler
     /// connections. The <c>netstandard2.0</c> build returns an <see cref="HttpClientHandler"/> with the
     /// connection settings of the platform.
     /// </remarks>
-    /// <param name="options">The options of the client. <see langword="null"/> means the defaults.</param>
+    /// <param name="options">
+    /// The options of the client. <see langword="null"/> means the defaults. Only the timeouts are read,
+    /// with the defaults and bounds the client applies: <see cref="ArgusClientOptions.ConnectTimeout"/>
+    /// never exceeds <see cref="ArgusClientOptions.EvaluateTimeout"/>, and nothing else is validated.
+    /// </param>
     /// <returns>A new handler, which the caller disposes.</returns>
     public static HttpMessageHandler Create(ArgusClientOptions? options = null)
     {
 #if NET8_0_OR_GREATER
-        options ??= new ArgusClientOptions();
-        var connectTimeout = options.ConnectTimeout > TimeSpan.Zero ? options.ConnectTimeout : ArgusClientOptions.DefaultConnectTimeout;
+        var connectTimeout = (options ?? new ArgusClientOptions()).Clamped().ConnectTimeout;
         return new SocketsHttpHandler
         {
             // Credentials must never follow a redirect to another host.

@@ -82,7 +82,8 @@ public sealed class ArgusAttestation
 /// </summary>
 /// <remarks>
 /// A malformed optional value, such as a broken JA4, is left out of the request: it costs that
-/// signal, never the whole evaluation. <see cref="ToString"/> masks the identifiers.
+/// signal, never the whole evaluation. <see cref="ToString"/> masks the identifiers and the IP
+/// address.
 /// </remarks>
 public sealed class EvaluateRequest
 {
@@ -138,10 +139,10 @@ public sealed class EvaluateRequest
     /// </summary>
     public DateTimeOffset? OccurredAt { get; set; }
 
-    /// <summary>Describes the event with the identifiers masked.</summary>
+    /// <summary>Describes the event with the identifiers and the IP address masked.</summary>
     /// <returns>The name and value of the main properties.</returns>
     public override string ToString() =>
-        $"EvaluateRequest {{ IpAddress = {IpAddress}, PhoneNumber = {ArgusSdk.Mask(PhoneNumber)}, "
+        $"EvaluateRequest {{ IpAddress = {ArgusSdk.Mask(IpAddress)}, PhoneNumber = {ArgusSdk.Mask(PhoneNumber)}, "
         + $"PhoneCountryIso = {PhoneCountryIso}, AccountId = {ArgusSdk.Mask(AccountId)}, DeviceId = {ArgusSdk.Mask(DeviceId)}, "
         + $"Channel = {Channel}, EventId = {EventId}, IdempotencyKey = {ArgusSdk.Mask(IdempotencyKey)}, OccurredAt = {OccurredAt:O} }}";
 }
