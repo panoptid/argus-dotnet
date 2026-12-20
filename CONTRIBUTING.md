@@ -92,8 +92,10 @@ new golden vectors in the tests, in `argus-doctor` and in the README.
 ## Releasing
 
 Set `VersionPrefix` in `Directory.Build.props` and `ArgusSdk.Version`, which a test
-compares, date the changelog entry, merge, then tag the merge commit `vX.Y.Z` and publish
-the packages that CI built for it.
+compares, date the changelog entry, merge, then push the annotated tag `vX.Y.Z`. Pushing
+a `v*` tag triggers the **Publish to NuGet** GitHub Actions workflow (which can also be
+triggered manually via `workflow_dispatch`), builds, tests, packs, and pushes all three
+packages and symbols to NuGet.org using the `NUGET_API_KEY` repository secret.
 
 ## Reporting bugs
 
