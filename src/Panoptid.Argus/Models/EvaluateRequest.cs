@@ -1,0 +1,147 @@
+using System;
+
+namespace Panoptid.Argus;
+
+/// <summary>What is being evaluated.</summary>
+public enum EvaluateEventType
+{
+    /// <summary>A one-time password is about to be sent (<c>otp.send</c>).</summary>
+    OtpSend,
+
+    /// <summary>Somebody tries to log in (<c>auth.login_attempt</c>).</summary>
+    LoginAttempt,
+}
+
+/// <summary>The delivery or surface channel of an event.</summary>
+public enum ArgusChannel
+{
+    /// <summary>Text message.</summary>
+    Sms,
+
+    /// <summary>WhatsApp message.</summary>
+    WhatsApp,
+
+    /// <summary>Voice call.</summary>
+    Voice,
+
+    /// <summary>E-mail.</summary>
+    Email,
+
+    /// <summary>Web browser.</summary>
+    Web,
+
+    /// <summary>Mobile app.</summary>
+    Mobile,
+}
+
+/// <summary>The outcome of an app attestation.</summary>
+public enum AttestationStatus
+{
+    /// <summary>There was no attestation.</summary>
+    None,
+
+    /// <summary>The attestation is valid.</summary>
+    Pass,
+
+    /// <summary>The attestation is not valid.</summary>
+    Fail,
+}
+
+/// <summary>The service that issued an app attestation.</summary>
+public enum AttestationProvider
+{
+    /// <summary>Apple App Attest.</summary>
+    AppAttest,
+
+    /// <summary>Google Play Integrity.</summary>
+    PlayIntegrity,
+
+    /// <summary>Firebase App Check.</summary>
+    FirebaseAppCheck,
+
+    /// <summary>Anything else.</summary>
+    Custom,
+}
+
+/// <summary>An app attestation verdict that your backend already verified.</summary>
+public sealed class ArgusAttestation
+{
+    /// <summary>The verdict.</summary>
+    public AttestationStatus Status { get; set; }
+
+    /// <summary>Who issued it.</summary>
+    public AttestationProvider? Provider { get; set; }
+
+    /// <summary>When the verdict was obtained.</summary>
+    public DateTimeOffset? VerifiedAt { get; set; }
+}
+
+/// <summary>
+/// Describes one event. Only <see cref="IpAddress"/> is required, but every identifier you add makes
+/// the decision better.
+/// </summary>
+/// <remarks>
+/// A malformed optional value, such as a broken JA4, is left out of the request: it costs that
+/// signal, never the whole evaluation. <see cref="ToString"/> masks the identifiers.
+/// </remarks>
+public sealed class EvaluateRequest
+{
+    /// <summary>
+    /// The end user's address, without a port. Behind a proxy, resolve it from a header your own proxy
+    /// sets; the address of the connection would be the proxy.
+    /// </summary>
+    public string? IpAddress { get; set; }
+
+    /// <summary>
+    /// The phone number as typed. It is normalized and hashed locally and never sent.
+    /// </summary>
+    public string? PhoneNumber { get; set; }
+
+    /// <summary>
+    /// The ISO 3166-1 alpha-2 country of <see cref="PhoneNumber"/>, when known. It takes precedence
+    /// over <see cref="ArgusClientOptions.DefaultCountryIso"/> for reading a national format. A
+    /// country that follows from the number itself always wins.
+    /// </summary>
+    public string? PhoneCountryIso { get; set; }
+
+    /// <summary>Your user id or login. It is hashed locally and never sent.</summary>
+    public string? AccountId { get; set; }
+
+    /// <summary>
+    /// Identifies the app installation or device. It is hashed locally and never sent.
+    /// </summary>
+    public string? DeviceId { get; set; }
+
+    /// <summary>How the code is delivered, or where the login happens.</summary>
+    public ArgusChannel? Channel { get; set; }
+
+    /// <summary>The JA4 TLS fingerprint computed by your edge proxy.</summary>
+    public string? Ja4 { get; set; }
+
+    /// <summary>The app attestation verdict.</summary>
+    public ArgusAttestation? Attestation { get; set; }
+
+    /// <summary>
+    /// Your correlation id, sent as it is: do not put personal data in it. Generated when empty.
+    /// </summary>
+    public string? EventId { get; set; }
+
+    /// <summary>
+    /// Makes a retry within 60 seconds return the same decision. It is sent as it is: do not put
+    /// personal data in it.
+    /// </summary>
+    public string? IdempotencyKey { get; set; }
+
+    /// <summary>
+    /// When it happened. Defaults to now. Argus rejects events more than five minutes away from its own
+    /// clock.
+    /// </summary>
+    public DateTimeOffset? OccurredAt { get; set; }
+
+    /// <summary>Describes the event with the identifiers masked.</summary>
+    /// <returns>The name and value of the main properties.</returns>
+    public override string ToString() =>
+        $"EvaluateRequest {{ IpAddress = {IpAddress}, PhoneNumber = {ArgusSdk.Mask(PhoneNumber)}, "
+        + $"PhoneCountryIso = {PhoneCountryIso}, AccountId = {ArgusSdk.Mask(AccountId)}, DeviceId = {ArgusSdk.Mask(DeviceId)}, "
+        + $"Channel = {Channel}, EventId = {EventId}, IdempotencyKey = {ArgusSdk.Mask(IdempotencyKey)}, OccurredAt = {OccurredAt:O} }}";
+}

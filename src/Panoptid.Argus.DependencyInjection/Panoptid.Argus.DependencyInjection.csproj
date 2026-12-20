@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>netstandard2.0;net8.0</TargetFrameworks>
+    <IsPackable>true</IsPackable>
+    <PackageId>Panoptid.Argus.DependencyInjection</PackageId>
+    <Title>PanoptID Argus SDK for ASP.NET Core and the Generic Host</Title>
+    <Description>Registers the PanoptID Argus client with Microsoft.Extensions.DependencyInjection: IHttpClientFactory, options validation at start-up, ILogger and an optional circuit breaker shared through IDistributedCache.</Description>
+    <PackageTags>panoptid;argus;antifraud;fraud-prevention;sms-pumping;otp;aspnetcore;dependency-injection</PackageTags>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <EnablePackageValidation>true</EnablePackageValidation>
+    <IsAotCompatible Condition="'$(TargetFramework)' == 'net8.0'">true</IsAotCompatible>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Panoptid.Argus\Panoptid.Argus.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Caching.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Http" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" />
+    <PackageReference Include="Microsoft.Extensions.Options" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Panoptid.Argus.Tests" />
+    <InternalsVisibleTo Include="Panoptid.Argus.NetStandard.Tests" />
+  </ItemGroup>
+
+</Project>

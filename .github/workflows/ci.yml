@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  test:
+    name: .NET ${{ matrix.dotnet }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dotnet: '8.0'
+            versions: 8.0.x
+          # The .NET 10 job tests on both runtimes.
+          - dotnet: '10.0'
+            versions: |
+              8.0.x
+              10.0.x
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        id: sdk
+        with:
+          dotnet-version: ${{ matrix.versions }}
+
+      # The runner brings newer SDKs along, and the newest one would win.
+      - name: Use exactly the SDK of the matrix
+        env:
+          SDK_VERSION: ${{ steps.sdk.outputs.dotnet-version }}
+          EXPECTED: ${{ matrix.dotnet }}
+        run: |
+          printf '{"sdk":{"version":"%s","rollForward":"disable"}}\n' "$SDK_VERSION" > global.json
+          dotnet --info
+          case "$(dotnet --version)" in "$EXPECTED".*) ;; *) echo "wrong SDK"; exit 1 ;; esac
+
+      - name: Build, warnings are errors
+        run: dotnet build -c Release -p:TreatWarningsAsErrors=true
+
+      - name: Test
+        run: dotnet test -c Release --no-build --logger "console;verbosity=normal"
+
+      - name: Pack
+        run: dotnet pack -c Release --no-build
+
+      - name: Inspect the packages
+        run: |
+          for id in Panoptid.Argus Panoptid.Argus.DependencyInjection; do
+            for file in "lib/net8.0/$id.dll" "lib/net8.0/$id.xml" "lib/netstandard2.0/$id.dll" "lib/netstandard2.0/$id.xml" README.md LICENSE; do
+              unzip -l "artifacts/$id".[0-9]*.nupkg "$file" > /dev/null || { echo "$id lacks $file"; exit 1; }
+            done
+          done
+          unzip -l artifacts/Panoptid.Argus.Doctor.[0-9]*.nupkg README.md LICENSE > /dev/null
+
+      - name: Install argus-doctor from its package
+        run: |
+          version=$(sed -n 's:.*<VersionPrefix>\(.*\)</VersionPrefix>.*:\1:p' Directory.Build.props)
+          dotnet tool install Panoptid.Argus.Doctor --version "$version" --add-source artifacts --tool-path "$RUNNER_TEMP/tools"
+          test "$("$RUNNER_TEMP/tools/argus-doctor" --version)" = "argus-doctor $version"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.dotnet == '10.0'
+        with:
+          name: packages
+          path: artifacts/
+          if-no-files-found: error
+
+  format:
+    name: Formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: dotnet format
+        run: dotnet format --verify-no-changes

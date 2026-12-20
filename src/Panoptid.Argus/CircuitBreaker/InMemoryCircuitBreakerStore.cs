@@ -1,0 +1,69 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Panoptid.Argus;
+
+/// <summary>The default store. The state lives as long as the process.</summary>
+internal sealed class InMemoryCircuitBreakerStore : ICircuitBreakerStore
+{
+    private readonly Func<DateTimeOffset> _clock;
+    private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
+
+    public InMemoryCircuitBreakerStore(Func<DateTimeOffset> clock) => _clock = clock;
+
+    public ValueTask<CircuitBreakerState> LoadAsync(string key, CancellationToken cancellationToken)
+    {
+        lock (_entries)
+        {
+            return new ValueTask<CircuitBreakerState>(Current(key, _clock()).State);
+        }
+    }
+
+    public ValueTask<int> AddFailureAsync(string key, TimeSpan timeToLive, CancellationToken cancellationToken) =>
+        new(Update(key, timeToLive, state => new CircuitBreakerState(state.Failures + 1, state.OpenUntil)).Failures);
+
+    public ValueTask ClearFailuresAsync(string key, CancellationToken cancellationToken)
+    {
+        Update(key, TimeSpan.Zero, state => new CircuitBreakerState(0, state.OpenUntil));
+        return default;
+    }
+
+    public ValueTask OpenAsync(string key, CircuitBreakerState state, TimeSpan timeToLive, CancellationToken cancellationToken)
+    {
+        Update(key, timeToLive, stored => new CircuitBreakerState(
+            state.Failures,
+            stored.OpenUntil > state.OpenUntil ? stored.OpenUntil : state.OpenUntil));
+        return default;
+    }
+
+    private CircuitBreakerState Update(string key, TimeSpan timeToLive, Func<CircuitBreakerState, CircuitBreakerState> change)
+    {
+        lock (_entries)
+        {
+            var now = _clock();
+            var entry = Current(key, now);
+            var expires = now + timeToLive;
+            var state = change(entry.State);
+            _entries[key] = new Entry(state, expires > entry.Expires ? expires : entry.Expires);
+            return state;
+        }
+    }
+
+    private Entry Current(string key, DateTimeOffset now) =>
+        _entries.TryGetValue(key, out var entry) && now < entry.Expires ? entry : default;
+
+    private readonly struct Entry
+    {
+        public Entry(CircuitBreakerState state, DateTimeOffset expires)
+        {
+            State = state;
+            Expires = expires;
+        }
+
+        public CircuitBreakerState State { get; }
+
+        public DateTimeOffset Expires { get; }
+    }
+}
