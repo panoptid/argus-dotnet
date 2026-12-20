@@ -95,7 +95,8 @@ Set `VersionPrefix` in `Directory.Build.props` and `ArgusSdk.Version`, which a t
 compares, date the changelog entry, merge, then push the annotated tag `vX.Y.Z`. Pushing
 a `v*` tag triggers the **Publish to NuGet** GitHub Actions workflow (which can also be
 triggered manually via `workflow_dispatch`), builds, tests, packs, and pushes all three
-packages and symbols to NuGet.org using the `NUGET_API_KEY` repository secret.
+packages and symbols to NuGet.org via NuGet Trusted Publishing (`NuGet/login` OIDC with
+the `NUGET_USER` repository secret — no static NuGet API key required).
 
 ## Reporting bugs
 
