@@ -24,9 +24,10 @@ namespace Panoptid.Argus;
 /// <para>
 /// Digits without <c>+</c> or <c>00</c> are read according to the default country, when there is one:
 /// with its trunk prefix; with its own calling code; or, where national numbers have a fixed length
-/// (the North American Numbering Plan, Russia, Kazakhstan and Belarus), as a national number without a
-/// trunk prefix. Anything else is refused rather than read with the calling code of another country:
-/// <c>(202) 555-0100</c> in the United States is <c>+12025550100</c>, never Egypt's <c>+20</c>.
+/// (the North American Numbering Plan, Russia, Kazakhstan, India, Spain and ~25 others), as a
+/// national number without a trunk prefix. Anything else is refused rather than read with the
+/// calling code of another country: <c>(202) 555-0100</c> in the United States is
+/// <c>+12025550100</c>, never Egypt's <c>+20</c>.
 /// </para>
 /// <para>
 /// Without a default country such digits are read as an international number. For complete
@@ -143,10 +144,41 @@ public sealed class DefaultPhoneNormalizer : IPhoneNormalizer
     private static readonly Dictionary<string, string[]> CallingCodes = BuildCallingCodes();
 
     /// <summary>
-    /// Countries whose national significant numbers all have the same length, so that a national number
-    /// typed without its trunk prefix can be told from an international one.
+    /// Exact national significant number length for calling codes whose national numbers, mobile and
+    /// fixed alike, all have the same length. Other calling codes accept any length allowed by E.164.
     /// </summary>
-    private static readonly Dictionary<string, int> NationalLengths = BuildNationalLengths();
+    private static readonly Dictionary<string, int> NationalLengths = new(StringComparer.Ordinal)
+    {
+        ["1"] = 10,
+        ["7"] = 10,
+        ["27"] = 9,
+        ["30"] = 10,
+        ["31"] = 9,
+        ["33"] = 9,
+        ["34"] = 9,
+        ["40"] = 9,
+        ["41"] = 9,
+        ["45"] = 8,
+        ["47"] = 8,
+        ["48"] = 9,
+        ["52"] = 10,
+        ["56"] = 9,
+        ["57"] = 10,
+        ["58"] = 10,
+        ["61"] = 9,
+        ["65"] = 8,
+        ["90"] = 10,
+        ["91"] = 10,
+        ["98"] = 10,
+        ["351"] = 9,
+        ["375"] = 9,
+        ["380"] = 9,
+        ["420"] = 9,
+        ["421"] = 9,
+        ["852"] = 8,
+        ["994"] = 9,
+        ["995"] = 9,
+    };
 
     /// <summary>The number of countries with a trunk rule, for a test that guards the table.</summary>
     internal static int TrunkRuleCount => TrunkRules.Count;
@@ -256,36 +288,44 @@ public sealed class DefaultPhoneNormalizer : IPhoneNormalizer
     /// <returns><c>+</c> and digits, or <see langword="null"/> when the digits do not fit the country.</returns>
     private static string? ReadNational(string digits, string iso, string[] codes)
     {
-        TrunkRules.TryGetValue(iso, out var rule);
-        var hasTrunk = rule.Trunk is not null && digits.StartsWith(rule.Trunk, StringComparison.Ordinal);
-        if (hasTrunk)
+        if (TrunkRules.TryGetValue(iso, out var rule)
+            && digits.StartsWith(rule.Trunk, StringComparison.Ordinal))
         {
-            var afterTrunk = digits.Substring(rule.Trunk!.Length);
+            var afterTrunk = digits.Substring(rule.Trunk.Length);
             if (afterTrunk.Length > 0 && (rule.Length == 0 || afterTrunk.Length == rule.Length))
             {
                 return "+" + rule.Code + afterTrunk;
             }
         }
 
-        var hasLength = NationalLengths.TryGetValue(iso, out var length);
         foreach (var code in codes)
         {
+            var hasLength = NationalLengths.TryGetValue(code, out var length);
             // Already international, without the "+".
             if (digits.StartsWith(code, StringComparison.Ordinal)
-                && (!hasLength || IsNationalNumber(iso, digits.Substring(code.Length), length)))
+                && (!hasLength || IsNationalNumber(code, digits.Substring(code.Length), length)))
             {
                 return "+" + digits;
             }
         }
-        // A national number without its trunk prefix. Digits that start like the trunk prefix are a
-        // mistyped national number more likely than a valid one.
-        return hasLength && !hasTrunk && IsNationalNumber(iso, digits, length) ? "+" + codes[0] + digits : null;
+        // A national number without its trunk prefix, for a country whose numbers all have the same
+        // length.
+        foreach (var code in codes)
+        {
+            if (NationalLengths.TryGetValue(code, out var length)
+                && IsNationalNumber(code, digits, length))
+            {
+                return "+" + code + digits;
+            }
+        }
+        return null;
     }
 
     /// <summary>Checks the length of a national significant number, and the shape of a North American one.</summary>
-    private static bool IsNationalNumber(string iso, string national, int length) =>
+    private static bool IsNationalNumber(string code, string national, int length) =>
         national.Length == length
-        && (CallingCodes[iso][0] != "1" || (national[0] is >= '2' and <= '9' && national[3] is >= '2' and <= '9'));
+        && national[0] != '0'
+        && (code != "1" || (national[0] is >= '2' and <= '9' && national[3] is >= '2' and <= '9'));
 
     private static Dictionary<string, string[]> BuildCallingCodes()
     {
@@ -323,25 +363,10 @@ public sealed class DefaultPhoneNormalizer : IPhoneNormalizer
         var result = new Dictionary<string, string[]>(StringComparer.Ordinal);
         foreach (var pair in codes)
         {
+            pair.Value.Sort(StringComparer.Ordinal);
             result[pair.Key] = pair.Value.ToArray();
         }
         return result;
-    }
-
-    private static Dictionary<string, int> BuildNationalLengths()
-    {
-        var lengths = new Dictionary<string, int>(StringComparer.Ordinal)
-        {
-            ["RU"] = 10,
-            ["KZ"] = 10,
-            ["BY"] = 9,
-            ["US"] = 10,
-        };
-        foreach (var iso in PhoneCountryTables.NanpOutsideUs.Values)
-        {
-            lengths[iso] = 10;
-        }
-        return lengths;
     }
 
     /// <summary>Maps a supported non-ASCII digit, or a full-width plus, to ASCII.</summary>

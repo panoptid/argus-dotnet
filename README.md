@@ -476,7 +476,7 @@ state is sent only when the prefix is unknown.
 
 With `DefaultCountryIso`, digits without `+` or `00` are a number of that country: after
 its trunk prefix, or with its own calling code in front. Where national numbers have one
-length, in the North American plan, Russia, Kazakhstan and Belarus, a number without
+length, in the North American plan, Russia, Kazakhstan, India, Spain and ~25 others, a number without
 either is completed too. Anything else is refused rather than read with the calling code
 of another country. Without `DefaultCountryIso` the digits are read as an international
 number.
