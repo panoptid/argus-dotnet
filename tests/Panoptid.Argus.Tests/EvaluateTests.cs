@@ -308,6 +308,8 @@ public sealed class EvaluateTests
         ["invalid phone"] = (new() { PhoneNumber = "12" }, ""),
         ["invalid phone keeps the country"] = (new() { PhoneNumber = "12", PhoneCountryIso = "id" }, "\"attributes\":{\"phone_country_iso\":\"ID\"}"),
         ["invalid country"] = (new() { PhoneCountryIso = "IDN" }, ""),
+        ["market country is normalized"] = (new() { MarketCountryIso = " id " }, "\"attributes\":{\"market_country_iso\":\"ID\"}"),
+        ["invalid market country"] = (new() { MarketCountryIso = "IDN" }, ""),
     };
 
     public static TheoryData<string> OptionalValueNames => new(OptionalValues.Keys);
@@ -351,6 +353,32 @@ public sealed class EvaluateTests
         Assert.Matches("^v1:[0-9a-f]{64}$", body["entities"]!["phone_hash"]!.GetValue<string>());
         Assert.Equal(prefix, body["attributes"]!["phone_prefix"]!.GetValue<string>());
         Assert.Equal(iso, body["attributes"]!["phone_country_iso"]?.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Market_country_is_strictly_opt_in()
+    {
+        await using var f = await Fixture.StartAsync(Allow, o => o.DefaultCountryIso = "ID");
+
+        // Omitting MarketCountryIso never derives it from DefaultCountryIso or PhoneNumber.
+        await f.Client.EvaluateOtpSendAsync(new EvaluateRequest { IpAddress = TestData.Ip, PhoneNumber = "0812-0000-0123" });
+        Assert.DoesNotContain("market_country_iso", f.Server.Last.Body, StringComparison.Ordinal);
+
+        // Explicit MarketCountryIso is normalized independently of the phone country.
+        var req = new EvaluateRequest
+        {
+            IpAddress = TestData.Ip,
+            PhoneNumber = "+491701234567",
+            MarketCountryIso = " id ",
+            Channel = ArgusChannel.Sms,
+        };
+        await f.Client.EvaluateOtpSendAsync(req);
+        var body = Body(f);
+        Assert.Equal("DE", body["attributes"]!["phone_country_iso"]?.GetValue<string>());
+        Assert.Equal("ID", body["attributes"]!["market_country_iso"]?.GetValue<string>());
+        Assert.Equal("sms", body["attributes"]!["channel"]?.GetValue<string>());
+        Assert.Contains("MarketCountryIso =  id ", req.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("491701234567", req.ToString(), StringComparison.Ordinal);
     }
 
     private static readonly string Long = new('x', 129);

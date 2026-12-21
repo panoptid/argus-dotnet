@@ -628,6 +628,7 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
                 ("event_type", eventName));
         }
         attributes.PhoneCountryIso ??= PhoneNumbers.ParseCountryIso(request.PhoneCountryIso);
+        attributes.MarketCountryIso = PhoneNumbers.ParseCountryIso(request.MarketCountryIso);
         if (EntityHasher.CanonicalAccount(request.AccountId ?? string.Empty).Length > 0)
         {
             entities.AccountHash = _hasher!.HashAccount(request.AccountId!);
