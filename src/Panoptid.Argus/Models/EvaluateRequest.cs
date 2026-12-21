@@ -105,6 +105,14 @@ public sealed class EvaluateRequest
     /// </summary>
     public string? PhoneCountryIso { get; set; }
 
+    /// <summary>
+    /// Optional ISO 3166-1 alpha-2 country of the business market or flow (for example <c>"ID"</c> or
+    /// <c>"KZ"</c>) in multi-country applications. Strictly opt-in and never derived from
+    /// <see cref="ArgusClientOptions.DefaultCountryIso"/> or <see cref="PhoneNumber"/>.
+    /// Setting <c>market_country_iso</c> requires Argus engine <c>&gt;= v3.1.0</c>.
+    /// </summary>
+    public string? MarketCountryIso { get; set; }
+
     /// <summary>Your user id or login. It is hashed locally and never sent.</summary>
     public string? AccountId { get; set; }
 
@@ -143,6 +151,6 @@ public sealed class EvaluateRequest
     /// <returns>The name and value of the main properties.</returns>
     public override string ToString() =>
         $"EvaluateRequest {{ IpAddress = {ArgusSdk.Mask(IpAddress)}, PhoneNumber = {ArgusSdk.Mask(PhoneNumber)}, "
-        + $"PhoneCountryIso = {PhoneCountryIso}, AccountId = {ArgusSdk.Mask(AccountId)}, DeviceId = {ArgusSdk.Mask(DeviceId)}, "
+        + $"PhoneCountryIso = {PhoneCountryIso}, MarketCountryIso = {MarketCountryIso}, AccountId = {ArgusSdk.Mask(AccountId)}, DeviceId = {ArgusSdk.Mask(DeviceId)}, "
         + $"Channel = {Channel}, EventId = {EventId}, IdempotencyKey = {ArgusSdk.Mask(IdempotencyKey)}, OccurredAt = {OccurredAt:O} }}";
 }

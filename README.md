@@ -474,6 +474,14 @@ full-width digits. `PhoneCountryIso` on the request overrides `DefaultCountryIso
 call. Argus derives the country from the number itself whenever it can; the country you
 state is sent only when the prefix is unknown.
 
+For multi-country applications that serve several markets under one API key, set
+`EvaluateRequest.MarketCountryIso` (ISO 3166-1 alpha-2, for example `"ID"` or `"KZ"`) to
+report the business market/flow separately from the destination phone country.
+`MarketCountryIso` is strictly opt-in and never derived from `DefaultCountryIso` or
+`PhoneNumber`. Setting `market_country_iso` requires Argus engine `>= v3.1.0`; older engines
+reject unknown fields with HTTP 422 and the client fails open (`http_422`), so upgrade the
+engine before setting it.
+
 With `DefaultCountryIso`, digits without `+` or `00` are a number of that country: after
 its trunk prefix, or with its own calling code in front. Where national numbers have one
 length, in the North American plan, Russia, Kazakhstan, India, Spain and ~25 others, a number without

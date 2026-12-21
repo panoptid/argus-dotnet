@@ -54,6 +54,9 @@ internal sealed class AttributesBody
     [JsonPropertyName("phone_country_iso")]
     public string? PhoneCountryIso { get; set; }
 
+    [JsonPropertyName("market_country_iso")]
+    public string? MarketCountryIso { get; set; }
+
     [JsonPropertyName("phone_prefix")]
     public string? PhonePrefix { get; set; }
 
@@ -61,7 +64,7 @@ internal sealed class AttributesBody
     public string? Channel { get; set; }
 
     [JsonIgnore]
-    public bool IsEmpty => PhoneCountryIso is null && PhonePrefix is null && Channel is null;
+    public bool IsEmpty => PhoneCountryIso is null && MarketCountryIso is null && PhonePrefix is null && Channel is null;
 }
 
 internal sealed class SignalsBody
