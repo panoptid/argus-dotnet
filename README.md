@@ -476,7 +476,20 @@ state is sent only when the prefix is unknown.
 
 For multi-country applications that serve several markets under one API key, set
 `EvaluateRequest.MarketCountryIso` (ISO 3166-1 alpha-2, for example `"ID"` or `"KZ"`) to
-report the business market/flow separately from the destination phone country.
+report the business market/flow separately from the destination phone country:
+
+```csharp
+var decision = await argus.EvaluateOtpSendAsync(
+    new EvaluateRequest
+    {
+        IpAddress = clientIp,
+        PhoneNumber = phone,               // E.164, e.g. "+4915123456789"
+        Channel = ArgusChannel.Sms,        // or ArgusChannel.WhatsApp, ArgusChannel.Voice
+        MarketCountryIso = marketCountry,  // e.g. "ID" (the market/flow the user is registering in)
+    },
+    cancellationToken);
+```
+
 `MarketCountryIso` is strictly opt-in and never derived from `DefaultCountryIso` or
 `PhoneNumber`. Setting `market_country_iso` requires Argus engine `>= v3.1.0`; older engines
 reject unknown fields with HTTP 422 and the client fails open (`http_422`), so upgrade the
