@@ -7,6 +7,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-21
+
 ### Added
 
 - `EvaluateRequest.MarketCountryIso` (normalized uppercase ISO 3166-1 alpha-2, strictly
@@ -117,6 +119,7 @@ First public release of `Panoptid.Argus`, `Panoptid.Argus.DependencyInjection` a
   `Idempotency-Key` and `event_id` values are replaced by their SHA-256.
 - Responses longer than 1 MiB are refused.
 
-[Unreleased]: https://github.com/panoptid/argus-dotnet/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/panoptid/argus-dotnet/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/panoptid/argus-dotnet/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/panoptid/argus-dotnet/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/panoptid/argus-dotnet/releases/tag/v1.0.0
