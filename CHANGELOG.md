@@ -7,6 +7,19 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Expanded `ArgusChannel` with OTP delivery channels (`Telegram`, `Viber`, `FlashCall`,
+  `Push`, `Rcs`, `Line`, `Zalo`, `WeChat`, `KakaoTalk`).
+- `EvaluateRequest.CustomChannel` for any local or custom delivery channel slug matching
+  `^[a-z][a-z0-9_-]{1,31}$` (trimmed and ASCII-lowercased locally), taking precedence over
+  `Channel` when non-empty. Invalid values omit `channel` and log a warning.
+
+### Deprecated
+
+- `ArgusChannel.Web` and `ArgusChannel.Mobile` are marked `[Obsolete]`; omit `Channel`
+  for login attempts or use an OTP delivery channel or `CustomChannel`.
+
 ## [1.2.1] - 2026-12-21
 
 ### Added

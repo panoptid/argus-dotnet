@@ -611,7 +611,7 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
     private EvaluateBody EvaluateBody(string eventName, string ip, EvaluateRequest request)
     {
         var entities = new EntitiesBody();
-        var attributes = new AttributesBody { Channel = WireNames.Of(request.Channel) };
+        var attributes = new AttributesBody { Channel = ResolveChannel(eventName, request) };
         if (NormalizePhone(request.PhoneNumber, request.PhoneCountryIso) is { } e164)
         {
             entities.PhoneHash = _hasher!.HashPhone(e164);
@@ -649,6 +649,24 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
             Attributes = attributes.IsEmpty ? null : attributes,
             Signals = signals.IsEmpty ? null : signals,
         };
+    }
+
+    private string? ResolveChannel(string eventName, EvaluateRequest request)
+    {
+        var raw = request.CustomChannel?.Trim();
+        if (!string.IsNullOrEmpty(raw))
+        {
+            if (WireNames.ParseChannelSlug(raw) is { } slug)
+            {
+                return slug;
+            }
+            _log.Log(
+                ArgusLogLevel.Warning,
+                "argus: invalid CustomChannel omitted",
+                ("event_type", eventName));
+            return null;
+        }
+        return WireNames.Of(request.Channel);
     }
 
     /// <summary>
