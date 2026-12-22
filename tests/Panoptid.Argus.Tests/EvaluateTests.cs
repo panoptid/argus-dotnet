@@ -381,6 +381,137 @@ public sealed class EvaluateTests
         Assert.DoesNotContain("491701234567", req.ToString(), StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(ArgusChannel.Sms, "sms", 0)]
+    [InlineData(ArgusChannel.WhatsApp, "whatsapp", 1)]
+    [InlineData(ArgusChannel.Voice, "voice", 2)]
+    [InlineData(ArgusChannel.Email, "email", 3)]
+    [InlineData(ArgusChannel.Telegram, "telegram", 6)]
+    [InlineData(ArgusChannel.Viber, "viber", 7)]
+    [InlineData(ArgusChannel.FlashCall, "flashcall", 8)]
+    [InlineData(ArgusChannel.Push, "push", 9)]
+    [InlineData(ArgusChannel.Rcs, "rcs", 10)]
+    [InlineData(ArgusChannel.Line, "line", 11)]
+    [InlineData(ArgusChannel.Zalo, "zalo", 12)]
+    [InlineData(ArgusChannel.WeChat, "wechat", 13)]
+    [InlineData(ArgusChannel.KakaoTalk, "kakaotalk", 14)]
+    public async Task Well_known_delivery_channels_are_serialized(ArgusChannel channel, string expectedWire, int expectedOrdinal)
+    {
+        Assert.Equal(expectedOrdinal, (int)channel);
+        await using var f = await Fixture.StartAsync(Allow);
+        var decision = await f.Client.EvaluateOtpSendAsync(new EvaluateRequest { IpAddress = TestData.Ip, Channel = channel });
+        Assert.False(decision.FailOpen, decision.Error?.Message);
+        Assert.Equal(expectedWire, Body(f)["attributes"]!["channel"]!.GetValue<string>());
+        Assert.Equal(0, f.Logs.Count(ArgusLogLevel.Warning));
+    }
+
+    [Fact]
+    public async Task Deprecated_surface_channels_remain_wire_compatible_in_v1()
+    {
+#pragma warning disable CS0618 // Intentional v1.x backwards-compatibility coverage.
+        var pairs = new (ArgusChannel Channel, string Wire, int Ordinal)[]
+        {
+            (ArgusChannel.Web, "web", 4),
+            (ArgusChannel.Mobile, "mobile", 5),
+        };
+#pragma warning restore CS0618
+
+        await using var f = await Fixture.StartAsync(Allow);
+        foreach (var (channel, wire, ordinal) in pairs)
+        {
+            Assert.Equal(ordinal, (int)channel);
+            var decision = await f.Client.EvaluateLoginAttemptAsync(new EvaluateRequest { IpAddress = TestData.Ip, Channel = channel });
+            Assert.False(decision.FailOpen, decision.Error?.Message);
+            Assert.Equal(wire, Body(f)["attributes"]!["channel"]!.GetValue<string>());
+        }
+    }
+
+    public static TheoryData<string, string> ValidCustomChannels => new()
+    {
+        { "vk", "vk" },
+        { "Telegram-Gateway", "telegram-gateway" },
+        { "  Telegram-Gateway \t\n", "telegram-gateway" },
+        { "zalo", "zalo" },
+        { "max", "max" },
+        { "signal", "signal" },
+        { "a0", "a0" },
+        { "a_", "a_" },
+        { "a-", "a-" },
+        { "a" + new string('b', 31), "a" + new string('b', 31) },
+    };
+
+    [Theory]
+    [MemberData(nameof(ValidCustomChannels))]
+    public async Task Valid_custom_channels_are_normalized_and_take_precedence(string raw, string expected)
+    {
+        await using var f = await Fixture.StartAsync(Allow);
+        var request = new EvaluateRequest
+        {
+            IpAddress = TestData.Ip,
+            Channel = ArgusChannel.Sms,
+            CustomChannel = raw,
+        };
+        var decision = await f.Client.EvaluateOtpSendAsync(request);
+        Assert.False(decision.FailOpen, decision.Error?.Message);
+        Assert.Equal(expected, Body(f)["attributes"]!["channel"]!.GetValue<string>());
+        Assert.Equal(0, f.Logs.Count(ArgusLogLevel.Warning));
+        Assert.Contains("CustomChannel = " + expected, request.ToString(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   \t\n")]
+    public async Task Blank_custom_channel_falls_back_to_enum_channel(string? customChannel)
+    {
+        await using var f = await Fixture.StartAsync(Allow);
+        var decision = await f.Client.EvaluateOtpSendAsync(new EvaluateRequest
+        {
+            IpAddress = TestData.Ip,
+            Channel = ArgusChannel.Telegram,
+            CustomChannel = customChannel,
+        });
+        Assert.False(decision.FailOpen, decision.Error?.Message);
+        Assert.Equal("telegram", Body(f)["attributes"]!["channel"]!.GetValue<string>());
+        Assert.Equal(0, f.Logs.Count(ArgusLogLevel.Warning));
+    }
+
+    public static TheoryData<string> InvalidCustomChannels => new()
+    {
+        "a",
+        "__empty__",
+        "-sms",
+        "sms/wa",
+        "sms!",
+        "sms wa",
+        "1sms",
+        "a" + new string('b', 32),
+        "\u0442\u0435\u0441\u0442",
+        "\u212Ams",
+        "\0vk",
+        TestData.Phone,
+    };
+
+    [Theory]
+    [MemberData(nameof(InvalidCustomChannels))]
+    public async Task Invalid_custom_channel_is_omitted_without_fallback_and_warns(string raw)
+    {
+        await using var f = await Fixture.StartAsync(Allow);
+        var request = new EvaluateRequest
+        {
+            IpAddress = TestData.Ip,
+            Channel = ArgusChannel.Sms,
+            CustomChannel = raw,
+        };
+        var decision = await f.Client.EvaluateOtpSendAsync(request);
+        Assert.False(decision.FailOpen, decision.Error?.Message);
+        Assert.Null(Body(f)["attributes"]);
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "invalid CustomChannel omitted"));
+        Assert.Contains("CustomChannel = " + ArgusSdk.Redacted, request.ToString(), StringComparison.Ordinal);
+        TestData.AssertNoLeaks(request.ToString());
+        TestData.AssertNoLeaks(f.Logs.ToString());
+    }
+
     private static readonly string Long = new('x', 129);
 
     public static TheoryData<string, string, string, string> Tokens => new()
@@ -529,11 +660,13 @@ public sealed class EvaluateTests
     {
         var request = TestData.FullRequest();
         request.IdempotencyKey = "otp:" + TestData.Phone;
+        request.CustomChannel = TestData.Account;
         TestData.AssertNoLeaks(request.ToString());
         // The IP address of an end user is personal data too.
         Assert.DoesNotContain(TestData.Ip, request.ToString(), StringComparison.Ordinal);
         Assert.Contains("IpAddress = " + ArgusSdk.Redacted, request.ToString(), StringComparison.Ordinal);
         Assert.Contains("IpAddress = ,", new EvaluateRequest().ToString(), StringComparison.Ordinal);
+        Assert.Contains("CustomChannel = ,", new EvaluateRequest().ToString(), StringComparison.Ordinal);
     }
 
     [Fact]

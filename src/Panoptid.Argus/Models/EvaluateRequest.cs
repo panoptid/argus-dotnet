@@ -12,7 +12,12 @@ public enum EvaluateEventType
     LoginAttempt,
 }
 
-/// <summary>The delivery or surface channel of an event.</summary>
+/// <summary>
+/// Well-known OTP delivery channels. For other local or custom delivery channels, set
+/// <see cref="EvaluateRequest.CustomChannel"/>. Non-legacy channels (other than <see cref="Sms"/>,
+/// <see cref="WhatsApp"/>, <see cref="Voice"/>, and <see cref="Email"/>) require Argus engine
+/// <c>&gt;= v3.1.1</c> (older engines return HTTP 422 and fail open with <c>http_422</c>).
+/// </summary>
 public enum ArgusChannel
 {
     /// <summary>Text message.</summary>
@@ -27,11 +32,40 @@ public enum ArgusChannel
     /// <summary>E-mail.</summary>
     Email,
 
-    /// <summary>Web browser.</summary>
+    /// <summary>Deprecated surface channel.</summary>
+    [Obsolete("Surface channels are deprecated; omit Channel for login attempts or use an OTP delivery channel or CustomChannel.")]
     Web,
 
-    /// <summary>Mobile app.</summary>
+    /// <summary>Deprecated surface channel.</summary>
+    [Obsolete("Surface channels are deprecated; omit Channel for login attempts or use an OTP delivery channel or CustomChannel.")]
     Mobile,
+
+    /// <summary>Telegram message.</summary>
+    Telegram,
+
+    /// <summary>Viber message.</summary>
+    Viber,
+
+    /// <summary>Flash call verification.</summary>
+    FlashCall,
+
+    /// <summary>Push notification.</summary>
+    Push,
+
+    /// <summary>RCS message.</summary>
+    Rcs,
+
+    /// <summary>LINE message.</summary>
+    Line,
+
+    /// <summary>Zalo message.</summary>
+    Zalo,
+
+    /// <summary>WeChat message.</summary>
+    WeChat,
+
+    /// <summary>KakaoTalk message.</summary>
+    KakaoTalk,
 }
 
 /// <summary>The outcome of an app attestation.</summary>
@@ -121,8 +155,22 @@ public sealed class EvaluateRequest
     /// </summary>
     public string? DeviceId { get; set; }
 
-    /// <summary>How the code is delivered, or where the login happens.</summary>
+    /// <summary>
+    /// Well-known OTP delivery channel. Ignored when <see cref="CustomChannel"/> is non-empty. Omit
+    /// for login attempts.
+    /// </summary>
     public ArgusChannel? Channel { get; set; }
+
+    /// <summary>
+    /// Custom lowercase delivery channel slug matching <c>^[a-z][a-z0-9_-]{1,31}$</c> (trimmed and
+    /// ASCII-lowercased locally, for example <c>"vk"</c>, <c>"max"</c>, <c>"signal"</c> or
+    /// <c>"telegram-gateway"</c>). Takes precedence over <see cref="Channel"/> when non-empty. If
+    /// set to an invalid value, <c>channel</c> is omitted from the request and a warning is logged.
+    /// Non-legacy channels (other than <c>sms</c>, <c>whatsapp</c>, <c>voice</c>, <c>email</c>)
+    /// require Argus engine <c>&gt;= v3.1.1</c> (older engines return HTTP 422 and fail open with
+    /// <c>http_422</c>).
+    /// </summary>
+    public string? CustomChannel { get; set; }
 
     /// <summary>The JA4 TLS fingerprint computed by your edge proxy.</summary>
     public string? Ja4 { get; set; }
@@ -152,5 +200,8 @@ public sealed class EvaluateRequest
     public override string ToString() =>
         $"EvaluateRequest {{ IpAddress = {ArgusSdk.Mask(IpAddress)}, PhoneNumber = {ArgusSdk.Mask(PhoneNumber)}, "
         + $"PhoneCountryIso = {PhoneCountryIso}, MarketCountryIso = {MarketCountryIso}, AccountId = {ArgusSdk.Mask(AccountId)}, DeviceId = {ArgusSdk.Mask(DeviceId)}, "
-        + $"Channel = {Channel}, EventId = {EventId}, IdempotencyKey = {ArgusSdk.Mask(IdempotencyKey)}, OccurredAt = {OccurredAt:O} }}";
+        + $"Channel = {Channel}, CustomChannel = {SafeCustomChannel(CustomChannel)}, EventId = {EventId}, IdempotencyKey = {ArgusSdk.Mask(IdempotencyKey)}, OccurredAt = {OccurredAt:O} }}";
+
+    private static string SafeCustomChannel(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? string.Empty : WireNames.ParseChannelSlug(value) ?? ArgusSdk.Redacted;
 }

@@ -196,6 +196,34 @@ of a fail-open decision, and skip it.
 Set `IdempotencyKey` on the request if your own endpoint may be retried: for 60 seconds Argus
 answers a repeated key with the same decision.
 
+### Delivery channels
+
+`ArgusChannel` covers common OTP delivery channels: `Sms`, `WhatsApp`, `Voice`, `Email`,
+`Telegram`, `Viber`, `FlashCall`, `Push`, `Rcs`, `Line`, `Zalo`, `WeChat`, and `KakaoTalk`.
+
+For any other local messenger or custom delivery channel, set `EvaluateRequest.CustomChannel`
+to a slug matching `^[a-z][a-z0-9_-]{1,31}$` (trimmed and ASCII-lowercased locally, for
+example `"vk"`, `"max"`, `"signal"`, or `"telegram-gateway"`):
+
+```csharp
+var decision = await argus.EvaluateOtpSendAsync(
+    new EvaluateRequest
+    {
+        IpAddress = clientIp,
+        PhoneNumber = phone,
+        CustomChannel = "telegram-gateway",
+    },
+    cancellationToken);
+```
+
+When `CustomChannel` is non-empty, it takes precedence over `Channel`. An invalid
+`CustomChannel` is dropped with a warning log and omits `channel` from the request without
+failing the evaluation.
+
+Non-legacy channels (anything other than `Sms`, `WhatsApp`, `Voice`, `Email`) require
+Argus engine `>= v3.1.1`; older engine versions reject them with HTTP `422` and the SDK
+fails open (`http_422`), leaving protection off for those requests.
+
 ## Quick start: login
 
 ```csharp
@@ -204,7 +232,6 @@ var decision = await argus.EvaluateLoginAttemptAsync(
     {
         IpAddress = clientIp,
         AccountId = login, // hashed locally, never sent
-        Channel = ArgusChannel.Web,
         Ja4 = ja4,         // optional: the TLS fingerprint from your own proxy
     },
     cancellationToken);
@@ -420,7 +447,7 @@ Phone numbers, account ids and device ids never leave your process. What Argus r
 and none when fewer than two would remain.
 | `AccountId` | `account_hash` |
 | `DeviceId` | `device_hash` |
-| `IpAddress`, `Channel`, `Ja4`, `Attestation` | as given, after validation |
+| `IpAddress`, `Channel`, `CustomChannel`, `MarketCountryIso`, `Ja4`, `Attestation` | as given, after validation |
 | `EventId`, `IdempotencyKey` | as given: do not put personal data in them |
 
 A hash is the key version, a colon and the lowercase hexadecimal HMAC-SHA256:
@@ -484,7 +511,7 @@ var decision = await argus.EvaluateOtpSendAsync(
     {
         IpAddress = clientIp,
         PhoneNumber = phone,               // E.164, e.g. "+4915123456789"
-        Channel = ArgusChannel.Sms,        // or ArgusChannel.WhatsApp, ArgusChannel.Voice
+        Channel = ArgusChannel.Sms,        // or ArgusChannel.WhatsApp, ArgusChannel.Telegram, or CustomChannel = "vk"
         MarketCountryIso = marketCountry,  // e.g. "ID" (the market/flow the user is registering in)
     },
     cancellationToken);

@@ -30,10 +30,46 @@ internal static class WireNames
         ArgusChannel.WhatsApp => "whatsapp",
         ArgusChannel.Voice => "voice",
         ArgusChannel.Email => "email",
+#pragma warning disable CS0618 // Keep v1.x wire mapping for deprecated surface channels.
         ArgusChannel.Web => "web",
         ArgusChannel.Mobile => "mobile",
+#pragma warning restore CS0618
+        ArgusChannel.Telegram => "telegram",
+        ArgusChannel.Viber => "viber",
+        ArgusChannel.FlashCall => "flashcall",
+        ArgusChannel.Push => "push",
+        ArgusChannel.Rcs => "rcs",
+        ArgusChannel.Line => "line",
+        ArgusChannel.Zalo => "zalo",
+        ArgusChannel.WeChat => "wechat",
+        ArgusChannel.KakaoTalk => "kakaotalk",
         _ => null,
     };
+
+    /// <summary>
+    /// Normalizes and validates a custom delivery channel slug against <c>^[a-z][a-z0-9_-]{1,31}$</c>.
+    /// Returns <see langword="null"/> when empty or invalid.
+    /// </summary>
+    public static string? ParseChannelSlug(string? raw)
+    {
+        if (raw is null)
+        {
+            return null;
+        }
+        var slug = Ascii.ToLower(raw.Trim());
+        if (slug.Length is < 2 or > 32 || slug[0] is < 'a' or > 'z')
+        {
+            return null;
+        }
+        for (var i = 1; i < slug.Length; i++)
+        {
+            if (slug[i] is not ((>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' or '-'))
+            {
+                return null;
+            }
+        }
+        return slug;
+    }
 
     public static string? Of(AttestationStatus value) => value switch
     {
