@@ -522,6 +522,30 @@ var decision = await argus.EvaluateOtpSendAsync(
 reject unknown fields with HTTP 422 and the client fails open (`http_422`), so upgrade the
 engine before setting it.
 
+For additional universal client dimensions (for example `brand`, `locale`, `flow`, or
+`platform`), set `EvaluateRequest.Context` (max 16 pairs; requires Argus engine `>= v3.2.0`):
+
+```csharp
+var decision = await argus.EvaluateOtpSendAsync(
+    new EvaluateRequest
+    {
+        IpAddress = clientIp,
+        PhoneNumber = phone,
+        Channel = ArgusChannel.Sms,
+        Context = new Dictionary<string, string?>
+        {
+            ["brand"] = "acme",
+            ["locale"] = "en-us",
+            ["flow"] = "signup",
+        },
+    },
+    cancellationToken);
+```
+
+Keys and values are ASCII-trimmed and ASCII-lowercased locally; invalid or sensitive/PII
+entries are omitted fail-open without logging key names, and `ToString()` logs only
+`ContextCount`.
+
 With `DefaultCountryIso`, digits without `+` or `00` are a number of that country: after
 its trunk prefix, or with its own calling code in front. Where national numbers have one
 length, in the North American plan, Russia, Kazakhstan, India, Spain and ~25 others, a number without

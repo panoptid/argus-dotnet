@@ -24,6 +24,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Fixtures\phone-country-tables.json" LogicalName="phone-country-tables.json" />
+    <EmbeddedResource Include="Fixtures\context-cases.json" LogicalName="context-cases.json" />
   </ItemGroup>
 
 </Project>

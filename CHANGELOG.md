@@ -7,6 +7,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- `EvaluateRequest.Context` (`IDictionary<string, string?>?`) for optional universal
+  lowercase client dimensions (`attributes.context`, max 16 pairs). Locally sorts raw keys
+  ordinally, ASCII-trims/lowercases, drops invalid or sensitive/PII entries without logging
+  key names, omits empty `context`/`attributes` (including in NativeAOT `WireJson`), and
+  formats `ContextCount` in `ToString()`. Requires Argus engine `>= v3.2.0`.
+
 ## [1.3.0] - 2026-12-22
 
 ### Added

@@ -31,6 +31,7 @@
              Exclude="..\Panoptid.Argus.Tests\bin\**;..\Panoptid.Argus.Tests\obj\**;..\Panoptid.Argus.Tests\DoctorTests.cs;..\Panoptid.Argus.Tests\RepositoryHygieneTests.cs"
              LinkBase="Shared" />
     <EmbeddedResource Include="..\Panoptid.Argus.Tests\Fixtures\phone-country-tables.json" LogicalName="phone-country-tables.json" />
+    <EmbeddedResource Include="..\Panoptid.Argus.Tests\Fixtures\context-cases.json" LogicalName="context-cases.json" />
   </ItemGroup>
 
 </Project>

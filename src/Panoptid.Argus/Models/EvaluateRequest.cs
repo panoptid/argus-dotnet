@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace Panoptid.Argus;
 
@@ -175,6 +176,14 @@ public sealed class EvaluateRequest
     /// <summary>The JA4 TLS fingerprint computed by your edge proxy.</summary>
     public string? Ja4 { get; set; }
 
+    /// <summary>
+    /// Optional universal lowercase key/value dimensions (<c>attributes.context</c>, max 16 pairs;
+    /// for example <c>brand</c>, <c>locale</c>, <c>flow</c>, or <c>platform</c>). Keys and values
+    /// are ASCII-trimmed and ASCII-lowercased locally; invalid or sensitive/PII entries are omitted
+    /// without failing the evaluation or logging key names. Requires Argus engine <c>&gt;= v3.2.0</c>.
+    /// </summary>
+    public IDictionary<string, string?>? Context { get; set; }
+
     /// <summary>The app attestation verdict.</summary>
     public ArgusAttestation? Attestation { get; set; }
 
@@ -200,7 +209,7 @@ public sealed class EvaluateRequest
     public override string ToString() =>
         $"EvaluateRequest {{ IpAddress = {ArgusSdk.Mask(IpAddress)}, PhoneNumber = {ArgusSdk.Mask(PhoneNumber)}, "
         + $"PhoneCountryIso = {PhoneCountryIso}, MarketCountryIso = {MarketCountryIso}, AccountId = {ArgusSdk.Mask(AccountId)}, DeviceId = {ArgusSdk.Mask(DeviceId)}, "
-        + $"Channel = {Channel}, CustomChannel = {SafeCustomChannel(CustomChannel)}, EventId = {EventId}, IdempotencyKey = {ArgusSdk.Mask(IdempotencyKey)}, OccurredAt = {OccurredAt:O} }}";
+        + $"Channel = {Channel}, CustomChannel = {SafeCustomChannel(CustomChannel)}, ContextCount = {Context?.Count ?? 0}, EventId = {EventId}, IdempotencyKey = {ArgusSdk.Mask(IdempotencyKey)}, OccurredAt = {OccurredAt:O} }}";
 
     private static string SafeCustomChannel(string? value) =>
         string.IsNullOrWhiteSpace(value) ? string.Empty : WireNames.ParseChannelSlug(value) ?? ArgusSdk.Redacted;

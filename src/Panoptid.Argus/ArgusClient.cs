@@ -64,6 +64,7 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
     private readonly BackgroundEvents _breakerReports = new(int.MaxValue);
     private readonly LogThrottle _fullWarnings = new(DroppedEventWarningInterval);
     private readonly LogThrottle _stoppedWarnings = new(DroppedEventWarningInterval);
+    private readonly LogThrottle _contextWarnings = new(DroppedEventWarningInterval);
     private long _droppedEvents;
     private int _disposed;
 
@@ -629,6 +630,15 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
         }
         attributes.PhoneCountryIso ??= PhoneNumbers.ParseCountryIso(request.PhoneCountryIso);
         attributes.MarketCountryIso = PhoneNumbers.ParseCountryIso(request.MarketCountryIso);
+        attributes.Context = ContextAttributes.Sanitize(request.Context, out var droppedContext);
+        if (droppedContext > 0 && _contextWarnings.TryEnter(_clock()))
+        {
+            _log.Log(
+                ArgusLogLevel.Warning,
+                "argus: invalid or sensitive context entries omitted",
+                ("event_type", eventName),
+                ("dropped", droppedContext));
+        }
         if (EntityHasher.CanonicalAccount(request.AccountId ?? string.Empty).Length > 0)
         {
             entities.AccountHash = _hasher!.HashAccount(request.AccountId!);
