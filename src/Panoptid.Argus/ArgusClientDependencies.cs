@@ -58,4 +58,10 @@ public sealed class ArgusClientDependencies
     /// deterministic in tests. The default is <see cref="DateTimeOffset.UtcNow"/>.
     /// </summary>
     public Func<DateTimeOffset>? Clock { get; set; }
+
+    /// <summary>
+    /// Overrides the per-operation timeout of <see cref="ResilientCircuitBreakerStore"/> in tests
+    /// that verify shared-store behaviour rather than store-timeout fallback.
+    /// </summary>
+    internal TimeSpan? CircuitBreakerStoreTimeout { get; set; }
 }

@@ -88,7 +88,7 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
         _hasher = normalized.Disabled ? null : new EntityHasher(normalized.HmacSecret, normalized.HmacKeyVersion);
         _breaker = dependencies?.CircuitBreaker ?? new StoreCircuitBreaker(
             dependencies?.CircuitBreakerStore is { } shared
-                ? new ResilientCircuitBreakerStore(shared, StoreTimeout(normalized), _clock, _log)
+                ? new ResilientCircuitBreakerStore(shared, dependencies.CircuitBreakerStoreTimeout ?? StoreTimeout(normalized), _clock, _log)
                 : new InMemoryCircuitBreakerStore(_clock),
             StoreCircuitBreaker.KeyFor(normalized.BaseUrl, normalized.ApiKey),
             normalized.BreakerFailureThreshold,
