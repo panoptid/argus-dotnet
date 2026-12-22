@@ -7,6 +7,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-22
+
+### Added
+
+- `EvaluateRequest.Context` (`IDictionary<string, string?>?`) for optional universal
+  lowercase client dimensions (`attributes.context`, max 16 pairs). Locally sorts raw keys
+  ordinally, ASCII-trims/lowercases, drops invalid or sensitive/PII entries without logging
+  key names, omits empty `context`/`attributes` (including in NativeAOT `WireJson`), and
+  formats `ContextCount` in `ToString()`. Requires Argus engine `>= v3.2.0`.
+
 ## [1.3.0] - 2026-12-22
 
 ### Added
@@ -142,7 +152,8 @@ First public release of `Panoptid.Argus`, `Panoptid.Argus.DependencyInjection` a
   `Idempotency-Key` and `event_id` values are replaced by their SHA-256.
 - Responses longer than 1 MiB are refused.
 
-[Unreleased]: https://github.com/panoptid/argus-dotnet/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/panoptid/argus-dotnet/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/panoptid/argus-dotnet/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/panoptid/argus-dotnet/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/panoptid/argus-dotnet/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/panoptid/argus-dotnet/compare/v1.1.0...v1.2.0

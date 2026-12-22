@@ -63,8 +63,11 @@ internal sealed class AttributesBody
     [JsonPropertyName("channel")]
     public string? Channel { get; set; }
 
+    [JsonPropertyName("context")]
+    public Dictionary<string, string>? Context { get; set; }
+
     [JsonIgnore]
-    public bool IsEmpty => PhoneCountryIso is null && MarketCountryIso is null && PhonePrefix is null && Channel is null;
+    public bool IsEmpty => PhoneCountryIso is null && MarketCountryIso is null && PhonePrefix is null && Channel is null && Context is null;
 }
 
 internal sealed class SignalsBody
