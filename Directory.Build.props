@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <!-- Keep in step with ArgusSdk.Version, which a test compares with the package version. -->
-    <VersionPrefix>1.2.1</VersionPrefix>
+    <VersionPrefix>1.3.0</VersionPrefix>
 
     <!-- C# 12 is what the oldest supported SDK (.NET 8) compiles. -->
     <LangVersion>12.0</LangVersion>
