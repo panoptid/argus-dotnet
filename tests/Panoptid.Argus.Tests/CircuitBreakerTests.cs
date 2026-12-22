@@ -16,6 +16,7 @@ public sealed class CircuitBreakerTests
     private static readonly RequestDelegate Allow = StubServer.Reply(200, TestData.AllowBody);
     private static readonly RequestDelegate Fail = StubServer.Reply(503);
     private static readonly TimeSpan OpenDuration = ArgusClientOptions.DefaultBreakerOpenDuration;
+    private static readonly TimeSpan TestStoreTimeout = TimeSpan.FromSeconds(5);
 
     [Fact]
     public async Task It_opens_after_consecutive_failures_and_closes_again()
@@ -279,7 +280,11 @@ public sealed class CircuitBreakerTests
         var clock = new TestClock();
         var store = new SharedStore(new InMemoryCircuitBreakerStore(() => clock.Now));
         await using var server = await StubServer.StartAsync(Fail);
-        Fixture Client(string key) => Fixture.Attach(server, clock, o => o.ApiKey = key, d => d.CircuitBreakerStore = store);
+        Fixture Client(string key) => Fixture.Attach(server, clock, o => o.ApiKey = key, d =>
+        {
+            d.CircuitBreakerStore = store;
+            d.CircuitBreakerStoreTimeout = TestStoreTimeout;
+        });
         await using var a = Client(TestData.ApiKey);
         await using var b = Client(TestData.ApiKey);
         await using var otherKey = Client("another-key");
@@ -320,6 +325,8 @@ public sealed class CircuitBreakerTests
         }
         await a.Client.FlushAsync();
         Assert.Equal((10, 0), (store.Loads - loads, store.Clears - clears));
+        Assert.Equal(0, a.Logs.Count(ArgusLogLevel.Warning, "breaker store failed"));
+        Assert.Equal(0, b.Logs.Count(ArgusLogLevel.Warning, "breaker store failed"));
     }
 
     [Fact]
@@ -395,7 +402,11 @@ public sealed class CircuitBreakerTests
     public async Task What_this_process_learned_while_the_store_was_down_still_counts()
     {
         var store = new FlakyStore(new InMemoryCircuitBreakerStore(() => DateTimeOffset.UnixEpoch)) { Down = true };
-        await using var f = await Fixture.StartAsync(Fail, o => o.BreakerFailureThreshold = 2, d => d.CircuitBreakerStore = store);
+        await using var f = await Fixture.StartAsync(Fail, o => o.BreakerFailureThreshold = 2, d =>
+        {
+            d.CircuitBreakerStore = store;
+            d.CircuitBreakerStoreTimeout = TestStoreTimeout;
+        });
         for (var i = 0; i < 2; i++)
         {
             await f.ExpectAsync("http_503", reached: true);
@@ -424,7 +435,11 @@ public sealed class CircuitBreakerTests
     {
         var shared = new InMemoryCircuitBreakerStore(() => DateTimeOffset.UnixEpoch);
         var store = new SharedStore(shared);
-        await using var f = await Fixture.StartAsync(Allow, o => o.BreakerFailureThreshold = 2, d => d.CircuitBreakerStore = store);
+        await using var f = await Fixture.StartAsync(Allow, o => o.BreakerFailureThreshold = 2, d =>
+        {
+            d.CircuitBreakerStore = store;
+            d.CircuitBreakerStoreTimeout = TestStoreTimeout;
+        });
         await f.ExpectAsync(null, reached: true);
         var key = Assert.Single(store.Keys.Keys);
 
