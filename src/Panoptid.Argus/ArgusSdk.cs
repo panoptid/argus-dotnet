@@ -4,7 +4,7 @@ namespace Panoptid.Argus;
 public static class ArgusSdk
 {
     /// <summary>The semantic version of this SDK, sent in the <c>User-Agent</c> header.</summary>
-    public const string Version = "1.3.0";
+    public const string Version = "1.4.0";
 
     /// <summary>Replaces every secret in log records, messages and printed values.</summary>
     public const string Redacted = "***REDACTED***";
