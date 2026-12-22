@@ -13,7 +13,9 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `Push`, `Rcs`, `Line`, `Zalo`, `WeChat`, `KakaoTalk`).
 - `EvaluateRequest.CustomChannel` for any local or custom delivery channel slug matching
   `^[a-z][a-z0-9_-]{1,31}$` (trimmed and ASCII-lowercased locally), taking precedence over
-  `Channel` when non-empty. Invalid values omit `channel` and log a warning.
+  `Channel` when non-empty. Invalid values omit `channel` and log a warning. Non-legacy
+  channels (other than `sms`, `whatsapp`, `voice`, `email`) require Argus engine
+  `>= v3.1.1` (older engines return HTTP `422` and fail open with `http_422`).
 
 ### Deprecated
 

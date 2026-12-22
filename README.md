@@ -220,6 +220,10 @@ When `CustomChannel` is non-empty, it takes precedence over `Channel`. An invali
 `CustomChannel` is dropped with a warning log and omits `channel` from the request without
 failing the evaluation.
 
+Non-legacy channels (anything other than `Sms`, `WhatsApp`, `Voice`, `Email`) require
+Argus engine `>= v3.1.1`; older engine versions reject them with HTTP `422` and the SDK
+fails open (`http_422`), leaving protection off for those requests.
+
 ## Quick start: login
 
 ```csharp

@@ -14,7 +14,9 @@ public enum EvaluateEventType
 
 /// <summary>
 /// Well-known OTP delivery channels. For other local or custom delivery channels, set
-/// <see cref="EvaluateRequest.CustomChannel"/>.
+/// <see cref="EvaluateRequest.CustomChannel"/>. Non-legacy channels (other than <see cref="Sms"/>,
+/// <see cref="WhatsApp"/>, <see cref="Voice"/>, and <see cref="Email"/>) require Argus engine
+/// <c>&gt;= v3.1.1</c> (older engines return HTTP 422 and fail open with <c>http_422</c>).
 /// </summary>
 public enum ArgusChannel
 {
@@ -160,10 +162,13 @@ public sealed class EvaluateRequest
     public ArgusChannel? Channel { get; set; }
 
     /// <summary>
-    /// Custom lowercase delivery channel slug matching <c>^[a-z][a-z0-9_-]{1,31}$</c> (ASCII-trimmed
-    /// and lowercased locally, for example <c>"vk"</c>, <c>"max"</c>, <c>"signal"</c> or
+    /// Custom lowercase delivery channel slug matching <c>^[a-z][a-z0-9_-]{1,31}$</c> (trimmed and
+    /// ASCII-lowercased locally, for example <c>"vk"</c>, <c>"max"</c>, <c>"signal"</c> or
     /// <c>"telegram-gateway"</c>). Takes precedence over <see cref="Channel"/> when non-empty. If
     /// set to an invalid value, <c>channel</c> is omitted from the request and a warning is logged.
+    /// Non-legacy channels (other than <c>sms</c>, <c>whatsapp</c>, <c>voice</c>, <c>email</c>)
+    /// require Argus engine <c>&gt;= v3.1.1</c> (older engines return HTTP 422 and fail open with
+    /// <c>http_422</c>).
     /// </summary>
     public string? CustomChannel { get; set; }
 
