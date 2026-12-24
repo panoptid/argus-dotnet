@@ -1,6 +1,7 @@
 # PanoptID Argus .NET SDK
 
 [![CI](https://github.com/panoptid/argus-dotnet/actions/workflows/ci.yml/badge.svg)](https://github.com/panoptid/argus-dotnet/actions/workflows/ci.yml)
+[![NuGet](https://img.shields.io/nuget/v/Panoptid.Argus.svg)](https://www.nuget.org/packages/Panoptid.Argus)
 [![.NET 8+ and netstandard2.0](https://img.shields.io/badge/.NET-8%2B%20%7C%20netstandard2.0-512BD4.svg)](#installation)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/panoptid/argus-dotnet/blob/master/LICENSE)
 
@@ -194,7 +195,10 @@ To wait for the result, as in a queue worker, use `SendOtpVerifyAsync`,
 of a fail-open decision, and skip it.
 
 Set `IdempotencyKey` on the request if your own endpoint may be retried: for 60 seconds Argus
-answers a repeated key with the same decision.
+answers a repeated key with the same decision when the payload matches. Reuse a key **only**
+for network retries of the exact same attempt — generate a fresh key for every new user click,
+resend, or delivery-channel cascade step (reusing a key with different attributes returns HTTP
+`409 Conflict` and fails open).
 
 ### Delivery channels
 
@@ -442,13 +446,13 @@ Phone numbers, account ids and device ids never leave your process. What Argus r
 | You pass | Argus receives |
 |---|---|
 | `PhoneNumber` | `phone_hash`, the first `PhonePrefixDigits` digits, the country |
+| `AccountId` | `account_hash` |
+| `DeviceId` | `device_hash` |
+| `IpAddress`, `Channel`, `CustomChannel`, `MarketCountryIso`, `Context`, `Ja4`, `Attestation` | as given, after normalization and validation |
+| `EventId`, `IdempotencyKey` | as given: do not put personal data in them |
 
 `phone_prefix` always leaves the last four digits out: a short number sends fewer digits,
 and none when fewer than two would remain.
-| `AccountId` | `account_hash` |
-| `DeviceId` | `device_hash` |
-| `IpAddress`, `Channel`, `CustomChannel`, `MarketCountryIso`, `Ja4`, `Attestation` | as given, after validation |
-| `EventId`, `IdempotencyKey` | as given: do not put personal data in them |
 
 A hash is the key version, a colon and the lowercase hexadecimal HMAC-SHA256:
 
