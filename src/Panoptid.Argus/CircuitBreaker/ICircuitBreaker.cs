@@ -6,8 +6,9 @@ namespace Panoptid.Argus;
 
 /// <summary>
 /// Decides whether a call may go out, so that an outage costs a handful of timeouts instead of one for
-/// every user. One instance covers evaluations, event reports and
-/// <see cref="IArgusClient.GetNetIntelAsync"/>.
+/// every user. The built-in implementation isolates evaluations, outcome reports and
+/// <see cref="IArgusClient.GetNetIntelAsync"/> behind separate per-route breakers; a custom
+/// <see cref="ICircuitBreaker"/> covers all three.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -104,8 +105,9 @@ public enum CircuitBreakerOutcomeKind
     Failure,
 
     /// <summary>
-    /// The breaker must open at once for <see cref="CircuitBreakerOutcome.OpenFor"/>: the API key is
-    /// rejected or the rate limit is exceeded.
+    /// The breaker must open at once for <see cref="CircuitBreakerOutcome.OpenFor"/>: repeated
+    /// authentication or endpoint rejections reached
+    /// <see cref="ArgusClientOptions.BreakerMisconfigurationThreshold"/>, or the rate limit was exceeded.
     /// </summary>
     Trip,
 }

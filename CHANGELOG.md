@@ -7,6 +7,27 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- `ArgusClientOptions.BreakerMisconfigurationThreshold` (default `2`, clamped to `1..1000`):
+  consecutive `401`, `403` or `404` responses required to open a route's circuit breaker.
+- `ArgusClientOptions.BreakerMaxRetryAfter` (default `30 s`, clamped to `1 s..5 min` and
+  validated at startup by `AddArgusClient`): caps how long an HTTP `429` `Retry-After`
+  header can keep a route's circuit breaker open.
+
+### Changed
+
+- Circuit breakers are now isolated per route (`evaluate`, `events` and `netintel`), with
+  route-scoped shared store keys (`argus:breaker:<hash>:<route>`), so an outage, rate
+  limit or success on `/v1/events` or `/v1/netintel/{ip}` never opens or resets the
+  `/v1/evaluate` breaker.
+- Default HTTP `429` `Retry-After` cap lowered from 5 minutes to 30 seconds (configurable
+  via `BreakerMaxRetryAfter`), and misconfiguration (`401`/`403`/`404`) now requires 2
+  consecutive hits by default before opening a route's breaker (a rejected half-open probe
+  still re-opens immediately).
+- Phone country-table contract parity test now reads the language-neutral
+  `ARGUS_DIAL_CODES_JSON` fixture instead of a server source file.
+
 ## [1.4.0] - 2026-12-22
 
 ### Added

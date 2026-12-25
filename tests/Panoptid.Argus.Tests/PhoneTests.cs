@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Xunit;
 
 namespace Panoptid.Argus.Tests;
@@ -301,30 +300,31 @@ public sealed class PhoneTests
     }
 
     /// <summary>
-    /// For maintainers with access to the server: set ARGUS_PHONE_COUNTRY_GO to the path of its
-    /// phone_country.go to compare the tables with their source.
+    /// For maintainers with access to the canonical API contract fixture: set ARGUS_DIAL_CODES_JSON
+    /// to the path of <c>dial_codes.json</c> to compare the tables with the server contract.
     /// </summary>
     [Fact]
     public void Country_tables_match_the_server()
     {
-        var path = Environment.GetEnvironmentVariable("ARGUS_PHONE_COUNTRY_GO");
+        var path = Environment.GetEnvironmentVariable("ARGUS_DIAL_CODES_JSON");
         if (string.IsNullOrEmpty(path))
         {
             return;
         }
-        var source = File.ReadAllText(path);
-        foreach (var (go, name) in new[]
+        using var document = JsonDocument.Parse(File.ReadAllText(path));
+        var root = document.RootElement;
+        Assert.Equal(1, root.GetProperty("schema_version").GetInt32());
+        foreach (var (jsonName, tableName) in new[]
         {
-            ("e164TwoDigit", "two_digit"),
-            ("e164ThreeDigit", "three_digit"),
-            ("ukCrownDependency", "crown_dependency"),
-            ("nanpNonUS", "nanp_outside_us"),
+            ("two_digit", "two_digit"),
+            ("three_digit", "three_digit"),
+            ("uk_crown_dependency", "crown_dependency"),
+            ("nanp_non_us", "nanp_outside_us"),
         })
         {
-            var table = Regex.Match(source, $@"var {go} = map\[string\]string\{{\n(.*?)\n\}}", RegexOptions.Singleline).Groups[1].Value;
-            var expected = Regex.Matches(table, "\"([0-9]+)\":\\s*\"([A-Z]{2})\"").ToDictionary(m => m.Groups[1].Value, m => m.Groups[2].Value);
+            var expected = root.GetProperty(jsonName).Deserialize<Dictionary<string, string>>()!;
             Assert.NotEmpty(expected);
-            Assert.Equal(expected.OrderBy(p => p.Key, StringComparer.Ordinal), Table(name).OrderBy(p => p.Key, StringComparer.Ordinal));
+            Assert.Equal(expected.OrderBy(p => p.Key, StringComparer.Ordinal), Table(tableName).OrderBy(p => p.Key, StringComparer.Ordinal));
         }
     }
 

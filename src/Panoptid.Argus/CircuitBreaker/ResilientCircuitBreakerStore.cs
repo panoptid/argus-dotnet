@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -40,8 +41,8 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
     /// </summary>
     private long _retryAt;
 
-    /// <summary>1 when process memory knows of failures that the shared store may lack.</summary>
-    private int _diverged;
+    /// <summary>Keys for which process memory knows of failures that the shared store may lack.</summary>
+    private readonly ConcurrentDictionary<string, byte> _diverged = new(StringComparer.Ordinal);
 
     /// <summary>Creates a wrapper.</summary>
     /// <param name="shared">The store to protect.</param>
@@ -69,18 +70,18 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
             return local;
         }
         // Open periods are mirrored in process memory, failures only while the store is down.
-        var failures = Volatile.Read(ref _diverged) == 1 ? Math.Max(shared.Failures, local.Failures) : shared.Failures;
+        var failures = _diverged.ContainsKey(key) ? Math.Max(shared.Failures, local.Failures) : shared.Failures;
         return new CircuitBreakerState(failures, Later(shared.OpenUntil, local.OpenUntil));
     }
 
     public async ValueTask<int> AddFailureAsync(string key, TimeSpan timeToLive, CancellationToken cancellationToken)
     {
         var (answered, shared) = await TryAsync(token => _shared.AddFailureAsync(key, timeToLive, token)).ConfigureAwait(false);
-        if (answered && Volatile.Read(ref _diverged) == 0)
+        if (answered && !_diverged.ContainsKey(key))
         {
             return shared;
         }
-        Volatile.Write(ref _diverged, 1);
+        _diverged[key] = 1;
         var local = await _local.AddFailureAsync(key, timeToLive, CancellationToken.None).ConfigureAwait(false);
         return Math.Max(shared, local);
     }
@@ -95,7 +96,7 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
         await _local.ClearFailuresAsync(key, CancellationToken.None).ConfigureAwait(false);
         if (answered)
         {
-            Volatile.Write(ref _diverged, 0);
+            _diverged.TryRemove(key, out _);
         }
     }
 
@@ -110,7 +111,7 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
         }).ConfigureAwait(false);
         if (!answered)
         {
-            Volatile.Write(ref _diverged, 1);
+            _diverged[key] = 1;
         }
     }
 

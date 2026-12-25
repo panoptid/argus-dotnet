@@ -5,7 +5,7 @@ using System.Threading.Tasks;
 namespace Panoptid.Argus;
 
 /// <summary>
-/// The built-in circuit breaker, on top of an <see cref="ICircuitBreakerStore"/>.
+/// The built-in circuit breaker for one Argus route, on top of an <see cref="ICircuitBreakerStore"/>.
 /// <list type="bullet">
 /// <item><description>
 /// Closed: every call goes through, and consecutive failures are counted.
@@ -22,8 +22,11 @@ namespace Panoptid.Argus;
 /// </summary>
 internal sealed class StoreCircuitBreaker : ICircuitBreaker
 {
-    /// <summary>The longest time a 429 response may switch the protection off.</summary>
-    internal static readonly TimeSpan MaxRetryAfter = TimeSpan.FromMinutes(5);
+    /// <summary>
+    /// The longest time a 429 response may switch protection off, matching the upper bound of
+    /// <see cref="ArgusClientOptions.BreakerMaxRetryAfter"/>.
+    /// </summary>
+    internal static readonly TimeSpan MaxRetryAfter = ArgusClientOptions.MaxBreakerMaxRetryAfter;
 
     /// <summary>How long after the last failure the count is remembered.</summary>
     internal static readonly TimeSpan FailureWindow = TimeSpan.FromMinutes(1);
@@ -35,6 +38,7 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
     internal static readonly TimeSpan StoreTimeout = TimeSpan.FromMilliseconds(50);
 
     private readonly ICircuitBreakerStore _store;
+    private readonly string _route;
     private readonly string _key;
     private readonly int _threshold;
     private readonly TimeSpan _openFor;
@@ -57,18 +61,20 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
     /// </summary>
     private long _announced;
 
-    /// <summary>Creates a breaker.</summary>
+    /// <summary>Creates a breaker for one route.</summary>
     /// <param name="store">
     /// Process memory, or a shared store wrapped in a <see cref="ResilientCircuitBreakerStore"/>: the
     /// breaker relies on it to be fast and to never throw.
     /// </param>
-    /// <param name="key">Identifies the endpoint and the API key.</param>
+    /// <param name="route">The operation name (<c>evaluate</c>, <c>events</c> or <c>netintel</c>).</param>
+    /// <param name="key">Identifies the endpoint, the API key and the route.</param>
     /// <param name="threshold">The consecutive failures that open the breaker.</param>
     /// <param name="openFor">How long it stays open.</param>
     /// <param name="clock">Supplies the current time.</param>
     /// <param name="log">Receives the state changes.</param>
     public StoreCircuitBreaker(
         ICircuitBreakerStore store,
+        string route,
         string key,
         int threshold,
         TimeSpan openFor,
@@ -76,6 +82,7 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
         SafeLogger log)
     {
         _store = store;
+        _route = route;
         _key = key;
         _threshold = threshold;
         _openFor = openFor;
@@ -85,10 +92,11 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
     }
 
     /// <summary>
-    /// Namespaces the state by endpoint and credential: staging and production, or two API keys, must
-    /// not trip each other in a shared store.
+    /// Namespaces the state by endpoint, credential and route: staging and production, two API keys or
+    /// two routes must not trip each other in a shared store.
     /// </summary>
-    public static string KeyFor(string baseUrl, string apiKey) => "argus:breaker:" + Hex.Sha256(baseUrl + "\n" + apiKey, 12);
+    public static string KeyFor(string baseUrl, string apiKey, string route) =>
+        "argus:breaker:" + Hex.Sha256(baseUrl + "\n" + apiKey, 12) + ":" + route;
 
     public async ValueTask<CircuitBreakerPermit> AcquireAsync(CancellationToken cancellationToken)
     {
@@ -145,7 +153,7 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
         }
         if (isProbe)
         {
-            _log.Log(ArgusLogLevel.Information, "argus: circuit breaker closed, the endpoint has recovered");
+            _log.Log(ArgusLogLevel.Information, "argus: circuit breaker closed, the endpoint has recovered", ("op", _route));
         }
     }
 
@@ -171,6 +179,7 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
         _log.Log(
             ArgusLogLevel.Warning,
             "argus: circuit breaker opened, calls fail open without reaching Argus",
+            ("op", _route),
             ("consecutive_failures", failures),
             ("open_for", _openFor));
     }
@@ -199,6 +208,7 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
         _log.Log(
             first ? ArgusLogLevel.Warning : ArgusLogLevel.Debug,
             "argus: circuit breaker is open, failing open",
+            ("op", _route),
             ("open_until", until));
     }
 }

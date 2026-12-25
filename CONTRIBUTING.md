@@ -67,8 +67,8 @@ When the tables of the server change:
 1. Update `PhoneCountryTables.cs` and, independently, the fixture
    `tests/Panoptid.Argus.Tests/Fixtures/phone-country-tables.json`.
 2. Update the sizes in `PhoneTests` and add the server's new test cases.
-3. With access to the server's source, compare both with it:
-   `ARGUS_PHONE_COUNTRY_GO=<path to phone_country.go> dotnet test -c Release`.
+3. Compare both against the canonical `dial_codes.json` fixture:
+   `ARGUS_DIAL_CODES_JSON=<path to dial_codes.json> dotnet test -c Release`.
 4. Release it as a minor version with a changelog entry.
 
 ## Changing the hashing or normalization rules

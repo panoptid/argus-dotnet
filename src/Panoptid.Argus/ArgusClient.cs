@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Net;
@@ -57,7 +58,7 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
     private readonly IPhoneNormalizer _phoneNormalizer;
     private readonly Func<DateTimeOffset> _clock;
     private readonly SafeLogger _log;
-    private readonly ICircuitBreaker _breaker;
+    private readonly Dictionary<string, RouteBreaker> _breakers;
     private readonly EntityHasher? _hasher; // null only when disabled
     private readonly ArgusTransport _transport;
     private readonly BackgroundEvents _background;
@@ -87,15 +88,27 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
         _log = new SafeLogger(dependencies?.Logger ?? new TraceLogger(), redactor);
         _phoneNormalizer = dependencies?.PhoneNormalizer ?? new DefaultPhoneNormalizer();
         _hasher = normalized.Disabled ? null : new EntityHasher(normalized.HmacSecret, normalized.HmacKeyVersion);
-        _breaker = dependencies?.CircuitBreaker ?? new StoreCircuitBreaker(
-            dependencies?.CircuitBreakerStore is { } shared
-                ? new ResilientCircuitBreakerStore(shared, dependencies.CircuitBreakerStoreTimeout ?? StoreTimeout(normalized), _clock, _log)
-                : new InMemoryCircuitBreakerStore(_clock),
-            StoreCircuitBreaker.KeyFor(normalized.BaseUrl, normalized.ApiKey),
-            normalized.BreakerFailureThreshold,
-            normalized.BreakerOpenDuration,
-            _clock,
-            _log);
+        var sharedStore = dependencies?.CircuitBreaker is null
+            ? dependencies?.CircuitBreakerStore is { } shared
+                ? (ICircuitBreakerStore)new ResilientCircuitBreakerStore(
+                    shared, dependencies.CircuitBreakerStoreTimeout ?? StoreTimeout(normalized), _clock, _log)
+                : new InMemoryCircuitBreakerStore(_clock)
+            : null;
+        RouteBreaker ForRoute(string route) => new(
+            dependencies?.CircuitBreaker ?? new StoreCircuitBreaker(
+                sharedStore!,
+                route,
+                StoreCircuitBreaker.KeyFor(normalized.BaseUrl, normalized.ApiKey, route),
+                normalized.BreakerFailureThreshold,
+                normalized.BreakerOpenDuration,
+                _clock,
+                _log));
+        _breakers = new Dictionary<string, RouteBreaker>(3, StringComparer.Ordinal)
+        {
+            [EvaluateOperation] = ForRoute(EvaluateOperation),
+            [EventsOperation] = ForRoute(EventsOperation),
+            [NetIntelOperation] = ForRoute(NetIntelOperation),
+        };
         _background = new BackgroundEvents(normalized.MaxBackgroundEvents);
         _transport = new ArgusTransport(normalized, dependencies?.HttpClient, redactor, _clock);
     }
@@ -479,13 +492,14 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
     }
 
     /// <summary>
-    /// Performs an authenticated call under the circuit breaker, updates the breaker and logs any
-    /// failure.
+    /// Performs an authenticated call under the circuit breaker of its route, updates the breaker and
+    /// logs any failure.
     /// </summary>
     private async Task<ApiResult<T>> GuardedAsync<T>(ApiCall<T> call, CancellationToken cancellationToken)
         where T : class
     {
-        var permit = await AcquireAsync(cancellationToken).ConfigureAwait(false);
+        var route = _breakers[call.Operation];
+        var permit = await AcquireAsync(route.Breaker, cancellationToken).ConfigureAwait(false);
         if (!permit.IsAllowed)
         {
             return new ApiResult<T>(new ArgusException(call.Operation, ArgusReasons.BreakerOpen, "the circuit breaker is open"));
@@ -494,17 +508,25 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
         try
         {
             var result = await _transport.ExchangeAsync(call, cancellationToken).ConfigureAwait(false);
-            outcome = result.Failure is null ? CircuitBreakerOutcome.Success : Assess(result.Failure, result.RetryAfter, call.Subject);
+            if (result.Failure is null)
+            {
+                route.ClearRejections();
+                outcome = CircuitBreakerOutcome.Success;
+            }
+            else
+            {
+                outcome = Assess(route, permit, result.Failure, result.RetryAfter, call.Subject);
+            }
             return result;
         }
         finally
         {
-            Report(permit, outcome);
+            Report(route.Breaker, permit, outcome);
         }
     }
 
     /// <summary>Logs a failure and decides what it says about the endpoint.</summary>
-    private CircuitBreakerOutcome Assess(ArgusException failure, TimeSpan retryAfter, string? subject)
+    private CircuitBreakerOutcome Assess(RouteBreaker route, CircuitBreakerPermit permit, ArgusException failure, TimeSpan retryAfter, string? subject)
     {
         void Log(ArgusLogLevel level, string message, TimeSpan? openFor = null) => _log.Log(
             level,
@@ -525,11 +547,14 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
         switch (failure.StatusCode)
         {
             case 401 or 403 or 404:
+                // Every occurrence is an error record; only repeated ones open the breaker, so that a
+                // single stray answer cannot switch protection off.
+                var opened = route.RecordRejection(permit.IsProbe, _options.BreakerMisconfigurationThreshold, _clock());
                 Log(
                     ArgusLogLevel.Error,
                     "argus: MISCONFIGURATION, Argus rejected the API key or the BaseUrl is wrong; every call fails open until this is fixed",
-                    _options.BreakerOpenDuration);
-                return CircuitBreakerOutcome.Trip(_options.BreakerOpenDuration);
+                    opened ? _options.BreakerOpenDuration : null);
+                return opened ? CircuitBreakerOutcome.Trip(_options.BreakerOpenDuration) : CircuitBreakerOutcome.Abandoned;
 
             case 429:
                 Log(ArgusLogLevel.Warning, "argus: rate limited, failing open", retryAfter);
@@ -538,6 +563,7 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
             case >= 400 and < 500:
                 // Argus is healthy and refused this particular request: an integration bug or a clock
                 // problem, worth an error record but no open breaker.
+                route.ClearRejections();
                 Log(ArgusLogLevel.Error, failure.Problem?.Has("occurred_at", "out_of_range") == true
                     ? "argus: request rejected because the clock of this host is off; synchronize it (NTP) and run argus-doctor"
                     : "argus: request rejected, failing open");
@@ -549,11 +575,11 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
         }
     }
 
-    private async ValueTask<CircuitBreakerPermit> AcquireAsync(CancellationToken cancellationToken)
+    private async ValueTask<CircuitBreakerPermit> AcquireAsync(ICircuitBreaker breaker, CancellationToken cancellationToken)
     {
         try
         {
-            return await _breaker.AcquireAsync(cancellationToken).ConfigureAwait(false);
+            return await breaker.AcquireAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception e)
         {
@@ -567,11 +593,11 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
     /// does not end at once goes on in the background, and <see cref="FlushAsync"/> and
     /// <see cref="DisposeAsync"/> wait for it.
     /// </summary>
-    private void Report(CircuitBreakerPermit permit, CircuitBreakerOutcome outcome)
+    private void Report(ICircuitBreaker breaker, CircuitBreakerPermit permit, CircuitBreakerOutcome outcome)
     {
         try
         {
-            var report = _breaker.ReportAsync(permit, outcome);
+            var report = breaker.ReportAsync(permit, outcome);
             if (report.IsCompleted)
             {
                 // Completed, so this does not block; it rethrows a failure.
@@ -843,6 +869,50 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
         if (Volatile.Read(ref _disposed) != 0)
         {
             throw new ObjectDisposedException(nameof(ArgusClient));
+        }
+    }
+
+    /// <summary>
+    /// Pairs one route's circuit breaker with its process-local counter of consecutive 401, 403 and 404
+    /// responses, so a stray rejection on one route never trips or resets another.
+    /// </summary>
+    private sealed class RouteBreaker
+    {
+        private readonly object _rejectionGate = new();
+        private int _rejections;
+        private DateTimeOffset _rejectionsExpires;
+
+        public RouteBreaker(ICircuitBreaker breaker) => Breaker = breaker;
+
+        public ICircuitBreaker Breaker { get; }
+
+        public bool RecordRejection(bool isProbe, int threshold, DateTimeOffset now)
+        {
+            lock (_rejectionGate)
+            {
+                if (now >= _rejectionsExpires || _rejectionsExpires - now > StoreCircuitBreaker.FailureWindow)
+                {
+                    _rejections = 0;
+                }
+                _rejections++;
+                _rejectionsExpires = now + StoreCircuitBreaker.FailureWindow;
+                if (!isProbe && _rejections < threshold)
+                {
+                    return false;
+                }
+                _rejections = 0;
+                _rejectionsExpires = default;
+                return true;
+            }
+        }
+
+        public void ClearRejections()
+        {
+            lock (_rejectionGate)
+            {
+                _rejections = 0;
+                _rejectionsExpires = default;
+            }
         }
     }
 }

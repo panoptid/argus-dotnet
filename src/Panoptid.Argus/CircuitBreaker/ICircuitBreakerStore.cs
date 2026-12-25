@@ -5,8 +5,9 @@ using System.Threading.Tasks;
 namespace Panoptid.Argus;
 
 /// <summary>
-/// Keeps the state of the built-in circuit breaker. Implement it on top of Redis or Valkey to share
-/// one breaker between processes.
+/// Keeps the state of the built-in per-route circuit breakers. Implement it on top of a distributed
+/// cache (such as Redis) to share breaker state between processes. The client uses one key per
+/// endpoint, API key and route (<c>evaluate</c>, <c>events</c> and <c>netintel</c>).
 /// </summary>
 /// <remarks>
 /// <para>
@@ -26,7 +27,7 @@ public interface ICircuitBreakerStore
 {
     /// <summary>Returns the state stored under a key.</summary>
     /// <param name="key">
-    /// Identifies the endpoint and the API key, without revealing the latter.
+    /// Identifies the endpoint, the API key and the route, without revealing the API key.
     /// </param>
     /// <param name="cancellationToken">Canceled after 50 ms at most.</param>
     /// <returns>The state, or the default value when there is none.</returns>
@@ -36,7 +37,7 @@ public interface ICircuitBreakerStore
     /// Adds one to <see cref="CircuitBreakerState.Failures"/>, atomically if possible, and keeps the
     /// state for at least <paramref name="timeToLive"/>.
     /// </summary>
-    /// <param name="key">Identifies the endpoint and the API key.</param>
+    /// <param name="key">Identifies the endpoint, the API key and the route.</param>
     /// <param name="timeToLive">How long to remember the count.</param>
     /// <param name="cancellationToken">Canceled after 50 ms at most.</param>
     /// <returns>The new count.</returns>
@@ -46,7 +47,7 @@ public interface ICircuitBreakerStore
     /// Sets <see cref="CircuitBreakerState.Failures"/> to zero and leaves
     /// <see cref="CircuitBreakerState.OpenUntil"/> unchanged.
     /// </summary>
-    /// <param name="key">Identifies the endpoint and the API key.</param>
+    /// <param name="key">Identifies the endpoint, the API key and the route.</param>
     /// <param name="cancellationToken">Canceled after 50 ms at most.</param>
     /// <returns>A task that ends with the operation.</returns>
     ValueTask ClearFailuresAsync(string key, CancellationToken cancellationToken);
@@ -56,7 +57,7 @@ public interface ICircuitBreakerStore
     /// <see cref="CircuitBreakerState.OpenUntil"/> that is later must win, so that a short open period
     /// never cuts a longer one short.
     /// </summary>
-    /// <param name="key">Identifies the endpoint and the API key.</param>
+    /// <param name="key">Identifies the endpoint, the API key and the route.</param>
     /// <param name="state">The new state.</param>
     /// <param name="timeToLive">How long to remember it.</param>
     /// <param name="cancellationToken">Canceled after 50 ms at most.</param>
@@ -64,7 +65,7 @@ public interface ICircuitBreakerStore
     ValueTask OpenAsync(string key, CircuitBreakerState state, TimeSpan timeToLive, CancellationToken cancellationToken);
 }
 
-/// <summary>What an <see cref="ICircuitBreakerStore"/> keeps for one endpoint.</summary>
+/// <summary>What an <see cref="ICircuitBreakerStore"/> keeps for one key.</summary>
 public readonly struct CircuitBreakerState : IEquatable<CircuitBreakerState>
 {
     /// <summary>Creates a state.</summary>

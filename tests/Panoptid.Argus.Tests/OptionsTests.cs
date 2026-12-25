@@ -23,6 +23,8 @@ public sealed class OptionsTests
         Assert.Equal(TimeSpan.FromMilliseconds(500), o.NetIntelTimeout);
         Assert.Equal(5, o.BreakerFailureThreshold);
         Assert.Equal(TimeSpan.FromSeconds(15), o.BreakerOpenDuration);
+        Assert.Equal(2, o.BreakerMisconfigurationThreshold);
+        Assert.Equal(TimeSpan.FromSeconds(30), o.BreakerMaxRetryAfter);
         Assert.Equal(256, o.MaxBackgroundEvents);
         Assert.False(o.Disabled);
         Assert.Equal(ArgusSdk.Redacted, o.ApiKey);
@@ -43,6 +45,8 @@ public sealed class OptionsTests
             o.NetIntelTimeout = TimeSpan.Zero;
             o.BreakerFailureThreshold = -1;
             o.BreakerOpenDuration = TimeSpan.Zero;
+            o.BreakerMisconfigurationThreshold = 0;
+            o.BreakerMaxRetryAfter = TimeSpan.FromSeconds(-5);
             o.MaxBackgroundEvents = 0;
         });
         var defaults = Normalize(o =>
@@ -63,6 +67,7 @@ public sealed class OptionsTests
             o.EvaluateTimeout = o.EventsTimeout = o.NetIntelTimeout = TimeSpan.FromTicks(1);
             o.PhonePrefixDigits = 1;
             o.BreakerOpenDuration = TimeSpan.FromTicks(1);
+            o.BreakerMaxRetryAfter = TimeSpan.FromTicks(1);
         });
         Assert.Equal(ArgusClientOptions.MinTimeout, low.EvaluateTimeout);
         Assert.Equal(ArgusClientOptions.MinTimeout, low.EventsTimeout);
@@ -70,13 +75,15 @@ public sealed class OptionsTests
         Assert.Equal(ArgusClientOptions.MinTimeout, low.ConnectTimeout); // never longer than an evaluation
         Assert.Equal(2, low.PhonePrefixDigits);
         Assert.Equal(TimeSpan.FromSeconds(1), low.BreakerOpenDuration);
+        Assert.Equal(TimeSpan.FromSeconds(1), low.BreakerMaxRetryAfter);
 
         var high = Normalize(o =>
         {
             o.EvaluateTimeout = o.EventsTimeout = o.NetIntelTimeout = o.ConnectTimeout = TimeSpan.MaxValue;
             o.PhonePrefixDigits = 15;
             o.BreakerOpenDuration = TimeSpan.FromDays(2);
-            o.BreakerFailureThreshold = o.MaxBackgroundEvents = int.MaxValue;
+            o.BreakerMaxRetryAfter = TimeSpan.FromHours(1);
+            o.BreakerFailureThreshold = o.BreakerMisconfigurationThreshold = o.MaxBackgroundEvents = int.MaxValue;
         });
         Assert.Equal(ArgusClientOptions.MaxTimeout, high.EvaluateTimeout);
         Assert.Equal(ArgusClientOptions.MaxTimeout, high.EventsTimeout);
@@ -84,7 +91,9 @@ public sealed class OptionsTests
         Assert.Equal(ArgusClientOptions.MaxTimeout, high.ConnectTimeout);
         Assert.Equal(7, high.PhonePrefixDigits);
         Assert.Equal(TimeSpan.FromHours(1), high.BreakerOpenDuration);
+        Assert.Equal(TimeSpan.FromMinutes(5), high.BreakerMaxRetryAfter);
         Assert.Equal(1000, high.BreakerFailureThreshold);
+        Assert.Equal(1000, high.BreakerMisconfigurationThreshold);
         Assert.Equal(100_000, high.MaxBackgroundEvents);
     }
 

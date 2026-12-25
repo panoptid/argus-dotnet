@@ -35,15 +35,16 @@ public sealed class ArgusClientDependencies
     public IArgusLogger? Logger { get; set; }
 
     /// <summary>
-    /// Replaces the circuit breaker altogether. To share the state of the built-in one between
-    /// processes, set <see cref="CircuitBreakerStore"/> instead.
+    /// Replaces the built-in per-route circuit breakers with a single breaker covering evaluations,
+    /// outcome reports and <see cref="IArgusClient.GetNetIntelAsync"/>. To share the state of the
+    /// built-in per-route breakers between processes, set <see cref="CircuitBreakerStore"/> instead.
     /// </summary>
     public ICircuitBreaker? CircuitBreaker { get; set; }
 
     /// <summary>
-    /// Keeps the state of the built-in circuit breaker, typically in Redis or Valkey. The default is
-    /// process memory, the right choice for a long-lived service. Ignored when
-    /// <see cref="CircuitBreaker"/> is set.
+    /// Keeps the state of the built-in per-route circuit breakers, typically in a distributed cache
+    /// such as Redis. The default is process memory, the right choice for a long-lived service.
+    /// Ignored when <see cref="CircuitBreaker"/> is set.
     /// </summary>
     public ICircuitBreakerStore? CircuitBreakerStore { get; set; }
 

@@ -135,6 +135,8 @@ public sealed class DependencyInjectionTests
             ["Argus:EvaluateTimeout"] = "00:00:01",
             ["Argus:DefaultCountryIso"] = "ID",
             ["Argus:BreakerFailureThreshold"] = "9",
+            ["Argus:BreakerMisconfigurationThreshold"] = "3",
+            ["Argus:BreakerMaxRetryAfter"] = "00:01:00",
         }).Build();
         await using var provider = Provider(services =>
         {
@@ -143,7 +145,9 @@ public sealed class DependencyInjectionTests
             services.AddArgusClient();
         });
         var options = ((ArgusClient)provider.GetRequiredService<IArgusClient>()).EffectiveOptions;
-        Assert.Equal((TimeSpan.FromSeconds(1), "ID", 9), (options.EvaluateTimeout, options.DefaultCountryIso, options.BreakerFailureThreshold));
+        Assert.Equal(
+            (TimeSpan.FromSeconds(1), "ID", 9, 3, TimeSpan.FromMinutes(1)),
+            (options.EvaluateTimeout, options.DefaultCountryIso, options.BreakerFailureThreshold, options.BreakerMisconfigurationThreshold, options.BreakerMaxRetryAfter));
     }
 
     [Fact]
@@ -173,6 +177,9 @@ public sealed class DependencyInjectionTests
     [InlineData("NetIntelTimeout", "00:01:00")]
     [InlineData("BreakerOpenDuration", "15")]
     [InlineData("BreakerOpenDuration", "00:00:00.100")]
+    [InlineData("BreakerMaxRetryAfter", "30")]
+    [InlineData("BreakerMaxRetryAfter", "00:00:00.100")]
+    [InlineData("BreakerMaxRetryAfter", "00:05:01")]
     public async Task Absurd_time_spans_stop_the_application_at_start(string name, string value)
     {
         using var host = HostWith(new() { [name] = value });
@@ -183,10 +190,10 @@ public sealed class DependencyInjectionTests
     }
 
     [Theory]
-    [InlineData("0", "00:00:00")]
-    [InlineData("00:00:00.500", "00:00:05")]
-    [InlineData("00:00:10", "01:00:00")]
-    public async Task Sensible_time_spans_start(string timeout, string openDuration)
+    [InlineData("0", "00:00:00", "00:00:00")]
+    [InlineData("00:00:00.500", "00:00:05", "00:00:30")]
+    [InlineData("00:00:10", "01:00:00", "00:05:00")]
+    public async Task Sensible_time_spans_start(string timeout, string openDuration, string maxRetryAfter)
     {
         using var host = HostWith(new()
         {
@@ -195,6 +202,7 @@ public sealed class DependencyInjectionTests
             ["EventsTimeout"] = timeout,
             ["NetIntelTimeout"] = timeout,
             ["BreakerOpenDuration"] = openDuration,
+            ["BreakerMaxRetryAfter"] = maxRetryAfter,
         });
         await host.StartAsync();
         await host.StopAsync();
@@ -236,6 +244,8 @@ public sealed class DependencyInjectionTests
     {
         Assert.Equal(ArgusClientOptions.MinBreakerOpenDuration, ArgusClientOptionsValidator.MinBreakerOpenDuration);
         Assert.Equal(ArgusClientOptions.MaxBreakerOpenDuration, ArgusClientOptionsValidator.MaxBreakerOpenDuration);
+        Assert.Equal(ArgusClientOptions.MinBreakerMaxRetryAfter, ArgusClientOptionsValidator.MinBreakerMaxRetryAfter);
+        Assert.Equal(ArgusClientOptions.MaxBreakerMaxRetryAfter, ArgusClientOptionsValidator.MaxBreakerMaxRetryAfter);
     }
 
     [Fact]
