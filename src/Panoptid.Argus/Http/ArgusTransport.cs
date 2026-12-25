@@ -23,6 +23,7 @@ internal sealed class ArgusTransport : IDisposable
     private readonly AuthenticationHeaderValue _authorization;
     private readonly Redactor _redactor;
     private readonly Func<DateTimeOffset> _clock;
+    private readonly TimeSpan _maxRetryAfter;
 
     /// <summary>Creates a transport.</summary>
     /// <param name="options">Normalized options, with the API key.</param>
@@ -38,6 +39,7 @@ internal sealed class ArgusTransport : IDisposable
         _authorization = new AuthenticationHeaderValue("Bearer", options.Disabled ? null : options.ApiKey);
         _redactor = redactor;
         _clock = clock;
+        _maxRetryAfter = options.BreakerMaxRetryAfter;
     }
 
     public void Dispose()
@@ -122,8 +124,8 @@ internal sealed class ArgusTransport : IDisposable
         };
     }
 
-    /// <summary>Reads delta seconds or an HTTP date, bounded to 1 s to 5 min.</summary>
-    internal static TimeSpan ParseRetryAfter(string? value, DateTimeOffset now)
+    /// <summary>Reads delta seconds or an HTTP date, bounded to 1 s to <paramref name="limit"/>.</summary>
+    internal static TimeSpan ParseRetryAfter(string? value, DateTimeOffset now, TimeSpan limit)
     {
         var delay = TimeSpan.Zero;
         if (value is not null && RetryConditionHeaderValue.TryParse(value, out var parsed))
@@ -131,7 +133,7 @@ internal sealed class ArgusTransport : IDisposable
             delay = parsed.Delta ?? parsed.Date - now ?? TimeSpan.Zero;
         }
         var shortest = TimeSpan.FromSeconds(1);
-        return delay < shortest ? shortest : delay > StoreCircuitBreaker.MaxRetryAfter ? StoreCircuitBreaker.MaxRetryAfter : delay;
+        return delay < shortest ? shortest : delay > limit ? limit : delay;
     }
 
     /// <summary>
@@ -380,7 +382,7 @@ internal sealed class ArgusTransport : IDisposable
         if (status == 429)
         {
             reason = ArgusReasons.RateLimited;
-            retryAfter = ParseRetryAfter(response.RetryAfter, _clock());
+            retryAfter = ParseRetryAfter(response.RetryAfter, _clock(), _maxRetryAfter);
         }
         string? detail = null;
         var problem = Parse(response.Body, WireJson.Instance.ArgusProblem);

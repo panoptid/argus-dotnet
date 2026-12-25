@@ -305,15 +305,17 @@ default.
 | `EvaluateTimeout` | 500 ms | One whole evaluation |
 | `EventsTimeout` | 1 s | One whole outcome report |
 | `NetIntelTimeout` | 500 ms | One `GetNetIntelAsync`, `LookupAsync` or `HealthCheckAsync` call |
-| `BreakerFailureThreshold` | `5` | Consecutive failures that open the circuit breaker |
-| `BreakerOpenDuration` | 15 s | How long it stays open |
+| `BreakerFailureThreshold` | `5` | Consecutive failures that open a route's circuit breaker |
+| `BreakerOpenDuration` | 15 s | How long a route's breaker stays open |
+| `BreakerMisconfigurationThreshold` | `2` | Consecutive 401, 403 or 404 responses that open a route's breaker |
+| `BreakerMaxRetryAfter` | 30 s | Maximum backoff for HTTP 429 `Retry-After`, 1 s to 5 min |
 | `IdempotencyKeyPrefix` | none | Keeps applications that share an API key apart |
 | `MaxBackgroundEvents` | `256` | Limit of queued outcome reports |
 | `Disabled` | `false` | Allow everything without network access |
 
-Timeouts are clamped to 20 ms to 10 s, `BreakerOpenDuration` to 1 s to 1 h.
-`AddArgusClient` refuses a value outside these ranges at start instead. A
-`CancellationToken` that is canceled earlier always wins.
+Timeouts are clamped to 20 ms to 10 s, `BreakerOpenDuration` to 1 s to 1 h and
+`BreakerMaxRetryAfter` to 1 s to 5 min. `AddArgusClient` refuses a value outside these
+ranges at start instead. A `CancellationToken` that is canceled earlier always wins.
 
 `ArgusClientDependencies`, the second argument of the constructor, replaces collaborators:
 
@@ -382,8 +384,8 @@ if (decision.FailOpenReason == ArgusReasons.BreakerOpen)
 | `http_503` and other 5xx | Argus is in trouble | warning | counts as a failure |
 | `http_301` and other 3xx | Redirect refused, `BaseUrl` is wrong | warning | counts as a failure |
 | `invalid_response` | Not an Argus response | warning | counts as a failure |
-| `rate_limited` | 429 | warning | opens for `Retry-After`, 1 s to 5 min |
-| `http_401`, `http_403`, `http_404` | Wrong API key or `BaseUrl` | **error** | opens at once |
+| `rate_limited` | 429 | warning | opens for `Retry-After`, 1 s to `BreakerMaxRetryAfter` (default 30 s) |
+| `http_401`, `http_403`, `http_404` | Wrong API key or `BaseUrl` | **error** | opens after `BreakerMisconfigurationThreshold` consecutive hits (default 2) |
 | `http_422` and other 4xx | Request rejected, e.g. the clock is off | error | no effect |
 | `breaker_open` | Skipped while the breaker is open | warning, once per period | |
 | `canceled` | Your token was canceled first | debug | no effect |
@@ -400,14 +402,18 @@ open the breaker.
 
 ### The circuit breaker
 
-It covers evaluations, outcome reports and `GetNetIntelAsync`. After
-`BreakerFailureThreshold` consecutive failures, calls fail open at once for
-`BreakerOpenDuration`. Then one request per process tests the endpoint while the others
-keep failing open. If it succeeds, the breaker closes.
+Evaluations, outcome reports and `GetNetIntelAsync` each have their own isolated circuit
+breaker, so an outage, rate limit or error on one route never opens or resets another
+route's breaker. After `BreakerFailureThreshold` consecutive failures on a route (or
+`BreakerMisconfigurationThreshold` consecutive 401/403/404 responses), calls on that route
+fail open at once for `BreakerOpenDuration`. Then one request per process tests the route
+while the others keep failing open. If it succeeds, that route's breaker closes.
 
-Its state lives in process memory, which is right for a long-lived service; an adapter for
-`IMemoryCache` would add nothing. For many short-lived or small processes, share it
-through the `IDistributedCache` of the application, for example Redis:
+When sharing state through `ICircuitBreakerStore`, each route uses its own key
+(`evaluate`, `events`, `netintel`). Its state lives in process memory by default, which is
+right for a long-lived service; an adapter for `IMemoryCache` would add nothing. For many
+short-lived or small processes, share it through the `IDistributedCache` of the
+application, for example Redis:
 
 ```csharp
 builder.Services.AddStackExchangeRedisCache(options => options.Configuration = "localhost:6379");

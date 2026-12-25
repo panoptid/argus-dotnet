@@ -19,6 +19,12 @@ internal sealed class ArgusClientOptionsValidator : IValidateOptions<ArgusClient
     /// <summary>The range of <see cref="ArgusClientOptions.BreakerOpenDuration"/>.</summary>
     internal static readonly TimeSpan MaxBreakerOpenDuration = TimeSpan.FromHours(1);
 
+    /// <summary>The range of <see cref="ArgusClientOptions.BreakerMaxRetryAfter"/>.</summary>
+    internal static readonly TimeSpan MinBreakerMaxRetryAfter = TimeSpan.FromSeconds(1);
+
+    /// <summary>The range of <see cref="ArgusClientOptions.BreakerMaxRetryAfter"/>.</summary>
+    internal static readonly TimeSpan MaxBreakerMaxRetryAfter = TimeSpan.FromMinutes(5);
+
     public ValidateOptionsResult Validate(string? name, ArgusClientOptions options)
     {
         var failures = new List<string>();
@@ -38,6 +44,7 @@ internal sealed class ArgusClientOptionsValidator : IValidateOptions<ArgusClient
             CheckRange(failures, nameof(ArgusClientOptions.EventsTimeout), options.EventsTimeout, ArgusClientOptions.MinTimeout, ArgusClientOptions.MaxTimeout);
             CheckRange(failures, nameof(ArgusClientOptions.NetIntelTimeout), options.NetIntelTimeout, ArgusClientOptions.MinTimeout, ArgusClientOptions.MaxTimeout);
             CheckRange(failures, nameof(ArgusClientOptions.BreakerOpenDuration), options.BreakerOpenDuration, MinBreakerOpenDuration, MaxBreakerOpenDuration);
+            CheckRange(failures, nameof(ArgusClientOptions.BreakerMaxRetryAfter), options.BreakerMaxRetryAfter, MinBreakerMaxRetryAfter, MaxBreakerMaxRetryAfter);
         }
         return failures.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(failures);
     }

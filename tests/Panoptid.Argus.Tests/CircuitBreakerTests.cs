@@ -165,27 +165,89 @@ public sealed class CircuitBreakerTests
     [InlineData(401)]
     [InlineData(403)]
     [InlineData(404)]
-    public async Task Misconfiguration_opens_it_immediately(int status)
+    public async Task Misconfiguration_opens_after_consecutive_rejections(int status)
     {
         await using var f = await Fixture.StartAsync(StubServer.Reply(status));
         await f.ExpectAsync("http_" + status, reached: true);
+        await f.ExpectAsync("http_" + status, reached: true);
         await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
-        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Error, "MISCONFIGURATION"));
+        Assert.Equal(2, f.Logs.Count(ArgusLogLevel.Error, "MISCONFIGURATION"));
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Error, "open_for="));
         f.Clock.Advance(OpenDuration);
         f.Server.Respond(Allow);
         await f.ExpectAsync(null, reached: true);
         await f.ExpectAsync(null, reached: true);
+
+        // Closed again: a single rejection does not re-open it.
+        f.Server.Respond(StubServer.Reply(status));
+        await f.ExpectAsync("http_" + status, reached: true);
+        await f.ExpectAsync("http_" + status, reached: true);
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+    }
+
+    [Fact]
+    public async Task A_stray_misconfiguration_never_opens_it()
+    {
+        await using var f = await Fixture.StartAsync(Allow);
+        for (var i = 0; i < 3; i++)
+        {
+            f.Server.Respond(StubServer.Reply(403));
+            await f.ExpectAsync("http_403", reached: true);
+            f.Server.Respond(Allow);
+            await f.ExpectAsync(null, reached: true);
+        }
+        // A non-misconfiguration 4xx also proves Argus is reachable and clears the streak.
+        f.Server.Respond(StubServer.Reply(401));
+        await f.ExpectAsync("http_401", reached: true);
+        f.Server.Respond(StubServer.Reply(422));
+        await f.ExpectAsync("http_422", reached: true);
+        // Rejections further apart than the window are unrelated as well.
+        f.Server.Respond(StubServer.Reply(403));
+        await f.ExpectAsync("http_403", reached: true);
+        f.Clock.Advance(StoreCircuitBreaker.FailureWindow);
+        await f.ExpectAsync("http_403", reached: true);
+        Assert.Equal(6, f.Logs.Count(ArgusLogLevel.Error, "MISCONFIGURATION"));
+        Assert.Equal(0, f.Logs.Count(ArgusLogLevel.Error, "open_for="));
+    }
+
+    [Fact]
+    public async Task Misconfiguration_threshold_is_configurable()
+    {
+        await using var immediate = await Fixture.StartAsync(StubServer.Reply(401), o => o.BreakerMisconfigurationThreshold = 1);
+        await immediate.ExpectAsync("http_401", reached: true);
+        await immediate.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+
+        await using var three = await Fixture.StartAsync(StubServer.Reply(401), o => o.BreakerMisconfigurationThreshold = 3);
+        await three.ExpectAsync("http_401", reached: true);
+        three.Server.Respond(StubServer.Reply(403));
+        await three.ExpectAsync("http_403", reached: true);
+        three.Server.Respond(StubServer.Reply(404));
+        await three.ExpectAsync("http_404", reached: true);
+        await three.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+    }
+
+    [Fact]
+    public async Task A_rejected_probe_opens_it_again_immediately()
+    {
+        await using var f = await OpenAsync();
+        f.Clock.Advance(OpenDuration);
+        f.Server.Respond(StubServer.Reply(401));
+        await f.ExpectAsync("http_401", reached: true);
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
     }
 
     [Theory]
+    [InlineData("20", 20)]
     [InlineData("30", 30)]
-    [InlineData("Sun, 20 Dec 2026 12:01:30 GMT", 90)]
+    [InlineData("Sun, 20 Dec 2026 12:00:25 GMT", 25)]
+    [InlineData("Sun, 20 Dec 2026 12:01:30 GMT", 30)] // capped at default 30 s
     [InlineData("", 1)]
     [InlineData("0", 1)]
     [InlineData("-5", 1)]
     [InlineData("soon", 1)]
     [InlineData("Sun, 20 Dec 2026 11:00:00 GMT", 1)] // in the past
-    [InlineData("86400", 300)] // absurdly long
+    [InlineData("90", 30)] // above default cap
+    [InlineData("86400", 30)] // absurdly long
     [InlineData("99999999999999999999", 1)]
     public async Task Retry_after_is_honoured(string header, int seconds)
     {
@@ -193,6 +255,23 @@ public sealed class CircuitBreakerTests
         await f.ExpectAsync(ArgusReasons.RateLimited, reached: true);
         f.Server.Respond(Allow);
         f.Clock.Advance(TimeSpan.FromSeconds(seconds) - TimeSpan.FromMilliseconds(1));
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+        f.Clock.Advance(TimeSpan.FromMilliseconds(1));
+        await f.ExpectAsync(null, reached: true);
+    }
+
+    [Theory]
+    [InlineData("90", 120, 90)] // configured cap allows 90 s
+    [InlineData("86400", 120, 120)] // configured cap bounds absurdly long value
+    [InlineData("86400", 3600, 300)] // hard cap is 5 min
+    public async Task Retry_after_cap_is_configurable(string header, int capSeconds, int expectedSeconds)
+    {
+        await using var f = await Fixture.StartAsync(
+            StubServer.Reply(429, "", ("Retry-After", header)),
+            o => o.BreakerMaxRetryAfter = TimeSpan.FromSeconds(capSeconds));
+        await f.ExpectAsync(ArgusReasons.RateLimited, reached: true);
+        f.Server.Respond(Allow);
+        f.Clock.Advance(TimeSpan.FromSeconds(expectedSeconds) - TimeSpan.FromMilliseconds(1));
         await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
         f.Clock.Advance(TimeSpan.FromMilliseconds(1));
         await f.ExpectAsync(null, reached: true);
@@ -229,23 +308,104 @@ public sealed class CircuitBreakerTests
         Assert.Equal(default, await store.LoadAsync("k", default));
     }
 
+    /// <summary>
+    /// Healthy outcome reports and NetIntel calls must not reset the failure streak of evaluations,
+    /// and an outage on one route must never open another route's breaker.
+    /// </summary>
     [Fact]
-    public async Task Evaluations_events_and_netintel_share_it()
+    public async Task Evaluations_events_and_netintel_have_isolated_breakers()
     {
-        await using var f = await Fixture.StartAsync(Fail);
-        for (var i = 0; i < 3; i++)
+        await using var f = await Fixture.StartAsync(context => context.Request.Path.Value switch
         {
-            var result = await f.Client.SendOtpVerifyAsync(TestData.DecisionId);
-            Assert.Equal(("http_503", false), (result.Reason, result.Skipped));
-        }
-        for (var i = 0; i < 2; i++)
+            "/v1/evaluate" => Fail(context),
+            "/v1/events" => StubServer.Reply(202, TestData.AcceptedBody)(context),
+            _ => StubServer.Reply(200, $$"""{"ip":"{{TestData.Ip}}"}""")(context),
+        });
+        for (var i = 0; i < 5; i++)
         {
-            Assert.Equal("http_503", (await Assert.ThrowsAsync<ArgusException>(() => f.Client.GetNetIntelAsync(TestData.Ip))).Reason);
+            await f.ExpectAsync("http_503", reached: true);
+            Assert.True((await f.Client.SendOtpVerifyAsync(TestData.DecisionId)).Accepted);
+            Assert.Equal(TestData.Ip, (await f.Client.GetNetIntelAsync(TestData.Ip)).Ip);
         }
         await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
-        var skipped = await f.Client.SendOtpVerifyAsync(TestData.DecisionId);
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "without reaching Argus op=evaluate"));
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "circuit breaker is open, failing open op=evaluate"));
+        Assert.True((await f.Client.SendOtpVerifyAsync(TestData.DecisionId)).Accepted);
+        Assert.Equal(TestData.Ip, (await f.Client.GetNetIntelAsync(TestData.Ip)).Ip);
+
+        await using var eventsDown = await Fixture.StartAsync(Fail);
+        for (var i = 0; i < 5; i++)
+        {
+            var result = await eventsDown.Client.SendOtpVerifyAsync(TestData.DecisionId);
+            Assert.Equal(("http_503", false), (result.Reason, result.Skipped));
+        }
+        var skipped = await eventsDown.Client.SendOtpVerifyAsync(TestData.DecisionId);
         Assert.Equal((ArgusReasons.BreakerOpen, true), (skipped.Reason, skipped.Skipped));
+        Assert.Equal(1, eventsDown.Logs.Count(ArgusLogLevel.Warning, "without reaching Argus op=events"));
+        Assert.Equal(1, eventsDown.Logs.Count(ArgusLogLevel.Warning, "circuit breaker is open, failing open op=events"));
+        await eventsDown.ExpectAsync("http_503", reached: true);
+        Assert.Equal("http_503", (await Assert.ThrowsAsync<ArgusException>(() => eventsDown.Client.GetNetIntelAsync(TestData.Ip))).Reason);
+
+        await using var netIntelDown = await Fixture.StartAsync(Fail);
+        for (var i = 0; i < 5; i++)
+        {
+            Assert.Equal("http_503", (await Assert.ThrowsAsync<ArgusException>(() => netIntelDown.Client.GetNetIntelAsync(TestData.Ip))).Reason);
+        }
+        Assert.Equal(ArgusReasons.BreakerOpen, (await Assert.ThrowsAsync<ArgusException>(() => netIntelDown.Client.GetNetIntelAsync(TestData.Ip))).Reason);
+        Assert.Equal(1, netIntelDown.Logs.Count(ArgusLogLevel.Warning, "without reaching Argus op=netintel"));
+        Assert.Equal(1, netIntelDown.Logs.Count(ArgusLogLevel.Warning, "circuit breaker is open, failing open op=netintel"));
+        await netIntelDown.ExpectAsync("http_503", reached: true);
+        Assert.Equal("http_503", (await netIntelDown.Client.SendOtpVerifyAsync(TestData.DecisionId)).Reason);
+    }
+
+    [Fact]
+    public async Task Rate_limits_and_misconfigurations_are_isolated_per_route()
+    {
+        // A 429 or 404 on /v1/netintel or /v1/events never opens /v1/evaluate.
+        await using var f = await Fixture.StartAsync(context => context.Request.Path.Value switch
+        {
+            "/v1/evaluate" => Allow(context),
+            "/v1/events" => StubServer.Reply(429, "", ("Retry-After", "30"))(context),
+            _ => StubServer.Reply(404)(context),
+        });
+        Assert.Equal(ArgusReasons.RateLimited, (await f.Client.SendOtpVerifyAsync(TestData.DecisionId)).Reason);
+        Assert.Equal(ArgusReasons.BreakerOpen, (await f.Client.SendOtpVerifyAsync(TestData.DecisionId)).Reason);
+
+        Assert.Equal("http_404", (await Assert.ThrowsAsync<ArgusException>(() => f.Client.GetNetIntelAsync(TestData.Ip))).Reason);
+        Assert.Equal("http_404", (await Assert.ThrowsAsync<ArgusException>(() => f.Client.GetNetIntelAsync(TestData.Ip))).Reason);
         Assert.Equal(ArgusReasons.BreakerOpen, (await Assert.ThrowsAsync<ArgusException>(() => f.Client.GetNetIntelAsync(TestData.Ip))).Reason);
+
+        await f.ExpectAsync(null, reached: true);
+
+        // A 429 on /v1/netintel never opens /v1/evaluate either.
+        await using var g = await Fixture.StartAsync(context => context.Request.Path.Value switch
+        {
+            "/v1/evaluate" => Allow(context),
+            "/v1/events" => StubServer.Reply(404)(context),
+            _ => StubServer.Reply(429, "", ("Retry-After", "30"))(context),
+        });
+        Assert.Equal(ArgusReasons.RateLimited, (await Assert.ThrowsAsync<ArgusException>(() => g.Client.GetNetIntelAsync(TestData.Ip))).Reason);
+        Assert.Equal(ArgusReasons.BreakerOpen, (await Assert.ThrowsAsync<ArgusException>(() => g.Client.GetNetIntelAsync(TestData.Ip))).Reason);
+        Assert.Equal("http_404", (await g.Client.SendOtpVerifyAsync(TestData.DecisionId)).Reason);
+        Assert.Equal("http_404", (await g.Client.SendOtpVerifyAsync(TestData.DecisionId)).Reason);
+        Assert.Equal(ArgusReasons.BreakerOpen, (await g.Client.SendOtpVerifyAsync(TestData.DecisionId)).Reason);
+        await g.ExpectAsync(null, reached: true);
+
+        // A 202 on /v1/events never resets /v1/evaluate's rejection streak, and a 401 on
+        // /v1/netintel never counts toward /v1/evaluate's rejection streak.
+        await using var h = await Fixture.StartAsync(context => context.Request.Path.Value switch
+        {
+            "/v1/events" => StubServer.Reply(202, TestData.AcceptedBody)(context),
+            _ => StubServer.Reply(401)(context),
+        });
+        Assert.Equal("http_401", (await Assert.ThrowsAsync<ArgusException>(() => h.Client.GetNetIntelAsync(TestData.Ip))).Reason);
+        await h.ExpectAsync("http_401", reached: true);
+        Assert.True((await h.Client.SendOtpVerifyAsync(TestData.DecisionId)).Accepted);
+        await h.ExpectAsync("http_401", reached: true);
+        await h.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+        // NetIntel only saw one 401 so far, so its breaker is still closed.
+        Assert.Equal("http_401", (await Assert.ThrowsAsync<ArgusException>(() => h.Client.GetNetIntelAsync(TestData.Ip))).Reason);
+        Assert.Equal(ArgusReasons.BreakerOpen, (await Assert.ThrowsAsync<ArgusException>(() => h.Client.GetNetIntelAsync(TestData.Ip))).Reason);
     }
 
     [Fact]
@@ -308,12 +468,21 @@ public sealed class CircuitBreakerTests
         await ExpectSettledAsync(b, ArgusReasons.BreakerOpen, reached: false);
         await ExpectSettledAsync(otherKey, "http_503", reached: true);
 
+        // Route isolation holds in a shared store too: events and netintel use distinct keys.
+        Assert.Equal("http_503", (await a.Client.SendOtpVerifyAsync(TestData.DecisionId)).Reason);
+        await a.Client.FlushAsync();
+        Assert.Equal("http_503", (await Assert.ThrowsAsync<ArgusException>(() => b.Client.GetNetIntelAsync(TestData.Ip))).Reason);
+        await b.Client.FlushAsync();
+
         server.Respond(Allow);
         clock.Advance(OpenDuration);
         await ExpectSettledAsync(b, null, reached: true);
         await ExpectSettledAsync(a, null, reached: true);
-        Assert.Equal(2, store.Keys.Count);
-        Assert.All(store.Keys.Keys, key => Assert.Matches("^argus:breaker:[0-9a-f]{24}$", key));
+        Assert.Equal(4, store.Keys.Count);
+        Assert.All(store.Keys.Keys, key => Assert.Matches("^argus:breaker:[0-9a-f]{24}:(evaluate|events|netintel)$", key));
+        Assert.Contains(store.Keys.Keys, key => key.EndsWith(":evaluate", StringComparison.Ordinal));
+        Assert.Contains(store.Keys.Keys, key => key.EndsWith(":events", StringComparison.Ordinal));
+        Assert.Contains(store.Keys.Keys, key => key.EndsWith(":netintel", StringComparison.Ordinal));
 
         // Healthy traffic costs one store operation per call, not two.
         await a.EvaluateAsync();
@@ -416,9 +585,14 @@ public sealed class CircuitBreakerTests
         // The store is back, and knows nothing of the open period.
         store.Down = false;
         f.Clock.Advance(ResilientCircuitBreakerStore.CoolDown);
-        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+        // A healthy call on another route must not clear evaluate's locally-learned failures.
+        f.Server.Respond(StubServer.Reply(202, TestData.AcceptedBody));
+        Assert.True((await f.Client.SendOtpVerifyAsync(TestData.DecisionId)).Accepted);
         await f.Client.FlushAsync();
         Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Information, "answers again"));
+
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+        await f.Client.FlushAsync();
 
         // Nor of the failures, which make the next call a probe.
         f.Clock.Advance(OpenDuration);
@@ -545,13 +719,15 @@ public sealed class CircuitBreakerTests
 
         f.Server.Respond(StubServer.Reply(401));
         await f.EvaluateAsync();
+        await f.EvaluateAsync();
         f.Server.Respond(StubServer.Reply(429, "", ("Retry-After", "7")));
         await f.EvaluateAsync();
         await f.Client.EvaluateOtpSendAsync(new EvaluateRequest { IpAddress = TestData.Ip }, new CancellationToken(true));
         Assert.Equal(
             new[]
             {
-                CircuitBreakerOutcome.Trip(OpenDuration), CircuitBreakerOutcome.Trip(TimeSpan.FromSeconds(7)), CircuitBreakerOutcome.Abandoned,
+                CircuitBreakerOutcome.Abandoned, CircuitBreakerOutcome.Trip(OpenDuration),
+                CircuitBreakerOutcome.Trip(TimeSpan.FromSeconds(7)), CircuitBreakerOutcome.Abandoned,
             },
             breaker.Outcomes);
         breaker.Outcomes.Clear();

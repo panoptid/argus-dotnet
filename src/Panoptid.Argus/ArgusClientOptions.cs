@@ -24,6 +24,7 @@ public sealed class ArgusClientOptions
 
     internal const int DefaultPhonePrefixDigits = 5;
     internal const int DefaultBreakerFailureThreshold = 5;
+    internal const int DefaultBreakerMisconfigurationThreshold = 2;
     internal const int DefaultMaxBackgroundEvents = 256;
 
     internal static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromMilliseconds(300);
@@ -31,6 +32,7 @@ public sealed class ArgusClientOptions
     internal static readonly TimeSpan DefaultEventsTimeout = TimeSpan.FromMilliseconds(1000);
     internal static readonly TimeSpan DefaultNetIntelTimeout = TimeSpan.FromMilliseconds(500);
     internal static readonly TimeSpan DefaultBreakerOpenDuration = TimeSpan.FromSeconds(15);
+    internal static readonly TimeSpan DefaultBreakerMaxRetryAfter = TimeSpan.FromSeconds(30);
 
     private const int MaxIdempotencyKeyPrefixLength = 64;
 
@@ -105,16 +107,29 @@ public sealed class ArgusClientOptions
     public TimeSpan NetIntelTimeout { get; set; } = DefaultNetIntelTimeout;
 
     /// <summary>
-    /// The number of consecutive transport errors or 5xx responses that opens the circuit breaker.
-    /// Default: 5.
+    /// The number of consecutive transport errors or 5xx responses that opens the circuit breaker of a
+    /// route. Evaluations, outcome reports and <see cref="IArgusClient.GetNetIntelAsync"/> each have
+    /// their own. Default: 5.
     /// </summary>
     public int BreakerFailureThreshold { get; set; } = DefaultBreakerFailureThreshold;
 
     /// <summary>
-    /// How long the circuit breaker stays open before it lets a probe through, 1 s to 1 h. Default:
-    /// 15 s.
+    /// How long a route's circuit breaker stays open before it lets a probe through, 1 s to 1 h.
+    /// Default: 15 s.
     /// </summary>
     public TimeSpan BreakerOpenDuration { get; set; } = DefaultBreakerOpenDuration;
+
+    /// <summary>
+    /// The number of consecutive 401, 403 or 404 responses that opens a route's circuit breaker for
+    /// <see cref="BreakerOpenDuration"/>. Each occurrence is logged at the error level. Default: 2.
+    /// </summary>
+    public int BreakerMisconfigurationThreshold { get; set; } = DefaultBreakerMisconfigurationThreshold;
+
+    /// <summary>
+    /// Caps how long a 429 response keeps a route's circuit breaker open, whatever its
+    /// <c>Retry-After</c> header asks for, 1 s to 5 min. Default: 30 s.
+    /// </summary>
+    public TimeSpan BreakerMaxRetryAfter { get; set; } = DefaultBreakerMaxRetryAfter;
 
     /// <summary>
     /// Prepended to every <c>Idempotency-Key</c>, to keep several applications that share an API
@@ -144,8 +159,8 @@ public sealed class ArgusClientOptions
         CultureInfo.InvariantCulture,
         "ArgusClientOptions {{ BaseUrl = {0}, ApiKey = {1}, HmacSecret = {2}, HmacKeyVersion = {3}, DefaultCountryIso = {4}, "
         + "PhonePrefixDigits = {5}, ConnectTimeout = {6}, EvaluateTimeout = {7}, EventsTimeout = {8}, NetIntelTimeout = {9}, "
-        + "BreakerFailureThreshold = {10}, BreakerOpenDuration = {11}, IdempotencyKeyPrefix = {12}, MaxBackgroundEvents = {13}, "
-        + "Disabled = {14} }}",
+        + "BreakerFailureThreshold = {10}, BreakerOpenDuration = {11}, BreakerMisconfigurationThreshold = {12}, "
+        + "BreakerMaxRetryAfter = {13}, IdempotencyKeyPrefix = {14}, MaxBackgroundEvents = {15}, Disabled = {16} }}",
         // Not valid, but options can be printed before they are validated.
         BaseUrl?.Contains("@") == true ? ArgusSdk.Redacted : BaseUrl,
         ArgusSdk.Mask(ApiKey),
@@ -159,6 +174,8 @@ public sealed class ArgusClientOptions
         NetIntelTimeout,
         BreakerFailureThreshold,
         BreakerOpenDuration,
+        BreakerMisconfigurationThreshold,
+        BreakerMaxRetryAfter,
         IdempotencyKeyPrefix,
         MaxBackgroundEvents,
         Disabled);
@@ -168,6 +185,12 @@ public sealed class ArgusClientOptions
 
     /// <summary>The longest <see cref="BreakerOpenDuration"/>, 1 h.</summary>
     internal static TimeSpan MaxBreakerOpenDuration { get; } = TimeSpan.FromHours(1);
+
+    /// <summary>The shortest <see cref="BreakerMaxRetryAfter"/>, 1 s.</summary>
+    internal static TimeSpan MinBreakerMaxRetryAfter { get; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>The longest <see cref="BreakerMaxRetryAfter"/>, 5 min.</summary>
+    internal static TimeSpan MaxBreakerMaxRetryAfter { get; } = TimeSpan.FromMinutes(5);
 
     /// <summary>Returns a copy with every default applied and every bound enforced.</summary>
     /// <exception cref="ArgusConfigurationException">A setting is missing or not valid.</exception>
@@ -230,6 +253,8 @@ public sealed class ArgusClientOptions
         o.NetIntelTimeout = ClampTimeout(NetIntelTimeout, DefaultNetIntelTimeout);
         o.BreakerFailureThreshold = Math.Min(OrDefault(BreakerFailureThreshold, DefaultBreakerFailureThreshold), 1000);
         o.BreakerOpenDuration = Min(Max(OrDefault(BreakerOpenDuration, DefaultBreakerOpenDuration), MinBreakerOpenDuration), MaxBreakerOpenDuration);
+        o.BreakerMisconfigurationThreshold = Math.Min(OrDefault(BreakerMisconfigurationThreshold, DefaultBreakerMisconfigurationThreshold), 1000);
+        o.BreakerMaxRetryAfter = Min(Max(OrDefault(BreakerMaxRetryAfter, DefaultBreakerMaxRetryAfter), MinBreakerMaxRetryAfter), MaxBreakerMaxRetryAfter);
         o.MaxBackgroundEvents = Math.Min(OrDefault(MaxBackgroundEvents, DefaultMaxBackgroundEvents), 100_000);
         return o;
     }
