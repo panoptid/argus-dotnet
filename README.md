@@ -181,14 +181,20 @@ against SMS pumping, so report **every** successful verification:
 argus.TryQueueEvent(new OutcomeEvent(OutcomeType.OtpVerify, storedDecisionId));
 ```
 
-`TryQueueEvent` returns at once and reports in the background. Disposing the client with
-`DisposeAsync`, which the container does when the application stops, delivers the reports
-in flight; `FlushAsync` waits for them earlier. A short-lived process, such as a console
-job or a function, must await one of them before it exits.
+`TryQueueEvent` returns at once and reports in the background. A background report that
+fails with a transient transport error is retried once after 250 ms while the events
+circuit breaker is closed. Reports with a blank `DecisionId` (the normal consequence of a
+fail-open decision) are skipped immediately without consuming a queue slot. Disposing the
+client with `DisposeAsync`, which the container does when the application stops, delivers
+the reports in flight; `FlushAsync` waits for them earlier. A short-lived process, such as
+a console job or a function, must await one of them before it exits.
 
 When `MaxBackgroundEvents` reports are in flight, or the client is disposed, `TryQueueEvent`
-returns `false` and drops the report. `DroppedEventCount` counts these drops for your
-metrics; a warning is logged at most once a minute.
+returns `false` and drops the report. `DroppedEventCount` counts every background outcome
+report that never reached Argus — both queue-full/disposed refusals and post-queue
+delivery failures (such as an open circuit breaker, non-202 response, or transport error
+after the retry), excluding blank `DecisionId` calls — for your metrics; queue refusal
+warnings are logged at most once a minute.
 
 To wait for the result, as in a queue worker, use `SendOtpVerifyAsync`,
 `SendOtpSendFailedAsync` or `SendEventAsync`. All of them accept the missing decision id
@@ -304,7 +310,7 @@ default.
 | `ConnectTimeout` | 300 ms | DNS, TCP and TLS together, at most `EvaluateTimeout` |
 | `EvaluateTimeout` | 500 ms | One whole evaluation |
 | `EventsTimeout` | 1 s | One whole outcome report |
-| `NetIntelTimeout` | 500 ms | One `GetNetIntelAsync`, `LookupAsync` or `HealthCheckAsync` call |
+| `NetIntelTimeout` | 1 s | One `GetNetIntelAsync`, `LookupAsync` or `HealthCheckAsync` call |
 | `BreakerFailureThreshold` | `5` | Consecutive failures that open a route's circuit breaker |
 | `BreakerOpenDuration` | 15 s | How long a route's breaker stays open |
 | `BreakerMisconfigurationThreshold` | `2` | Consecutive 401, 403 or 404 responses that open a route's breaker |
@@ -487,10 +493,18 @@ time. Every service that reports to the same Argus application needs the same se
 
 **Logs** contain no secret, phone number, account id, device id, end-user IP address or
 response body; a phone number in an error message is masked, also when it is written with
-spaces, dashes or brackets. Printing, logging or JSON-encoding `ArgusClientOptions` shows
-`***REDACTED***` in place of both secrets, and `EvaluateRequest.ToString()` masks the
-identifiers and the IP address. `AddArgusClient` also removes the request
-logging of `IHttpClientFactory`, which would write IP addresses into the log.
+spaces, dashes or brackets, and ANSI escape sequences and Unicode format/Bidi override
+characters are stripped. Printing, logging or encoding `ArgusClientOptions` with
+`System.Text.Json` (both reflection and source-generated `JsonSerializerContext`s / Native
+AOT) shows `***REDACTED***` in place of both secrets. `EvaluateRequest.ToString()` and
+`System.Text.Json` serialization of `EvaluateRequest` (including source-generated
+`JsonSerializerContext`s) mask `IpAddress`, `PhoneNumber`, `AccountId`, `DeviceId`,
+`IdempotencyKey`, invalid `CustomChannel` values, and `Context` values so accidental
+structured `System.Text.Json` logging cannot expose end-user data (deserializing
+`EvaluateRequest` from JSON throws `NotSupportedException` because redacted output cannot
+be round-tripped; internal wire serialization for HTTP requests is unaffected).
+`AddArgusClient` also removes the request logging of `IHttpClientFactory`, which would
+write IP addresses into the log.
 
 ## Phone numbers
 
@@ -620,7 +634,8 @@ Result: OK (0 failed, 0 warnings)
 | `--api-key` | `ARGUS_API_KEY` | API key; prefer the environment, command lines are visible to other users |
 | `--probe-ip` | | Address to look up, default `203.0.113.42`, which is reserved for documentation |
 | `--samples` | | Measured requests per connection mode, 3 to 100, default 20 |
-| `--json` | | Report as JSON |
+| `--no-network` | | Skip network, latency, API key and clock checks (validates runtime, HMAC vectors, secret length and base URL only) |
+| `--json` | | Report as JSON (canonical schema v2: includes `schema_version: 2`, `sdk: "argus-dotnet"`, and `recommended_timeouts_ms.eval_timeout`) |
 | `--version` | | Print the version |
 
 `ARGUS_HMAC_SECRET` is checked for its length, if it is set; it is never sent. The exit

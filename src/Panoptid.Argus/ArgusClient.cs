@@ -51,6 +51,9 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
     /// <summary>How often a warning about dropped event reports may be written.</summary>
     internal static readonly TimeSpan DroppedEventWarningInterval = TimeSpan.FromMinutes(1);
 
+    /// <summary>Pause before retrying a background event report after a transient transport error.</summary>
+    internal static readonly TimeSpan BackgroundEventRetryDelay = TimeSpan.FromMilliseconds(250);
+
     /// <summary>How long <see cref="DisposeAsync"/> waits for circuit breaker reports in flight.</summary>
     internal static readonly TimeSpan BreakerReportFlushTimeout = TimeSpan.FromSeconds(1);
 
@@ -66,6 +69,8 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
     private readonly LogThrottle _fullWarnings = new(DroppedEventWarningInterval);
     private readonly LogThrottle _stoppedWarnings = new(DroppedEventWarningInterval);
     private readonly LogThrottle _contextWarnings = new(DroppedEventWarningInterval);
+    private readonly LogThrottle _phoneWarnings = new(DroppedEventWarningInterval);
+    private readonly CancellationTokenSource _disposing = new();
     private long _droppedEvents;
     private int _disposed;
 
@@ -91,7 +96,13 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
         var sharedStore = dependencies?.CircuitBreaker is null
             ? dependencies?.CircuitBreakerStore is { } shared
                 ? (ICircuitBreakerStore)new ResilientCircuitBreakerStore(
-                    shared, dependencies.CircuitBreakerStoreTimeout ?? StoreTimeout(normalized), _clock, _log)
+                    shared,
+                    dependencies.CircuitBreakerStoreTimeout ?? StoreTimeout(normalized),
+                    _clock,
+                    _log,
+                    normalized.BreakerOpenDuration > StoreCircuitBreaker.MaxRetryAfter
+                        ? normalized.BreakerOpenDuration
+                        : StoreCircuitBreaker.MaxRetryAfter)
                 : new InMemoryCircuitBreakerStore(_clock)
             : null;
         RouteBreaker ForRoute(string route) => new(
@@ -119,13 +130,18 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
     public ArgusClientOptions EffectiveOptions => _options.Masked();
 
     /// <summary>
-    /// The number of event reports <see cref="TryQueueEvent"/> refused since the client was created,
-    /// because <see cref="ArgusClientOptions.MaxBackgroundEvents"/> reports were in flight or the client
-    /// was disposed. Each of them is an outcome Argus never learns, so export it as a metric.
+    /// The number of background event reports passed to <see cref="TryQueueEvent"/> that never reached
+    /// Argus since the client was created: refused because <see cref="ArgusClientOptions.MaxBackgroundEvents"/>
+    /// reports were in flight or the client was disposed, or failed during background delivery (such as
+    /// an open circuit breaker, non-202 response, invalid id/type, or transport error after the single
+    /// 250 ms retry). Reports with a blank <see cref="OutcomeEvent.DecisionId"/> are skipped without
+    /// consuming a queue slot and are never counted. Each counted drop is an outcome Argus never
+    /// learns, so export it as a metric.
     /// </summary>
     /// <remarks>
-    /// A refusal is logged as a warning at most once a minute, with this number; the other ones are
-    /// logged at the debug level.
+    /// A queue-full or disposed refusal is logged as a warning at most once a minute, with this number;
+    /// further refusals are logged at the debug level. Post-queue delivery failures are already logged
+    /// by the underlying send path.
     /// </remarks>
     public long DroppedEventCount => Interlocked.Read(ref _droppedEvents);
 
@@ -250,21 +266,16 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
             {
                 throw new ArgumentNullException(nameof(outcome));
             }
+            if (string.IsNullOrWhiteSpace(outcome.DecisionId))
+            {
+                // The normal consequence of a fail-open decision: nothing to report and never a drop.
+                return false;
+            }
             // A copy, because the caller may reuse the object; and the time when it happened, not when
             // the report runs.
             var copy = new OutcomeEvent(outcome.Type, outcome.DecisionId);
             var occurredAt = outcome.OccurredAt ?? _clock();
-            var start = _background.TryStart(async () =>
-            {
-                try
-                {
-                    await SendEventCoreAsync(copy, occurredAt, CancellationToken.None).ConfigureAwait(false);
-                }
-                catch (Exception e)
-                {
-                    Unexpected(EventsOperation, e);
-                }
-            });
+            var start = _background.TryStart(() => DeliverBackgroundEventAsync(copy, occurredAt));
             if (start != BackgroundStart.Started)
             {
                 var dropped = Interlocked.Increment(ref _droppedEvents);
@@ -308,7 +319,10 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
             "/v1/netintel/" + ip,
             _options.NetIntelTimeout,
             WireJson.Instance.NetIntel,
-            static intel => !string.IsNullOrEmpty(intel.Ip));
+            static intel => !string.IsNullOrEmpty(intel.Ip))
+        {
+            SensitiveTokens = SensitiveIpTokens(ip),
+        };
         var result = await GuardedAsync(call, cancellationToken).ConfigureAwait(false);
         if (result.Failure is not null)
         {
@@ -326,7 +340,8 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
         LookupOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        var path = new StringBuilder("/lookup/").Append(RequireIp(LookupOperation, ipAddress));
+        var ip = RequireIp(LookupOperation, ipAddress);
+        var path = new StringBuilder("/lookup/").Append(ip);
         var separator = '?';
         if (options is { Extended: true })
         {
@@ -346,6 +361,7 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
             static record => !string.IsNullOrEmpty(record.Ip))
         {
             Authorize = false,
+            SensitiveTokens = SensitiveIpTokens(ip),
         };
         var result = await _transport.ExchangeAsync(call, cancellationToken).ConfigureAwait(false);
         if (result.Failure is not null)
@@ -408,9 +424,9 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
     }
 
     /// <summary>
-    /// Refuses new background events, waits for those in flight, each of which ends within its
-    /// timeout, lets the circuit breaker record their outcomes, for up to a second, and closes the
-    /// connections.
+    /// Refuses new background events, waits for those in flight (including a single 250 ms retry on a
+    /// transient transport error), lets the circuit breaker record their outcomes, for up to a second,
+    /// and closes the connections.
     /// </summary>
     /// <remarks>
     /// A short-lived process that shares the breaker through <see cref="ICircuitBreakerStore"/> must
@@ -445,6 +461,8 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
         _background.Stop();
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
+            _disposing.Cancel();
+            _disposing.Dispose();
             _transport.Dispose();
         }
     }
@@ -452,6 +470,68 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
     /// <summary>Describes the client with the secrets masked.</summary>
     /// <returns>The type and the endpoint.</returns>
     public override string ToString() => $"ArgusClient {{ {_options} }}";
+
+    private async Task DeliverBackgroundEventAsync(OutcomeEvent outcome, DateTimeOffset occurredAt)
+    {
+        try
+        {
+            var result = await SendEventCoreAsync(outcome, occurredAt, CancellationToken.None).ConfigureAwait(false);
+            if (result.Reason == ArgusReasons.TransportError && MayRetryEvent())
+            {
+                await WaitForRetryDelayAsync().ConfigureAwait(false);
+                if (MayRetryEvent())
+                {
+                    var retried = await SendEventCoreAsync(outcome, occurredAt, CancellationToken.None).ConfigureAwait(false);
+                    if (retried.Reason != ArgusReasons.BreakerOpen)
+                    {
+                        result = retried;
+                    }
+                }
+            }
+            if (result.Error is not null && result.Reason != ArgusReasons.MissingDecisionId)
+            {
+                var dropped = Interlocked.Increment(ref _droppedEvents);
+                _log.Log(
+                    ArgusLogLevel.Debug,
+                    "argus: background event report was not delivered",
+                    ("event_type", WireNames.Of(outcome.Type)),
+                    ("reason", result.Reason),
+                    ("dropped_total", dropped));
+            }
+        }
+        catch (Exception e)
+        {
+            Unexpected(EventsOperation, e);
+            Interlocked.Increment(ref _droppedEvents);
+        }
+    }
+
+    private async Task WaitForRetryDelayAsync()
+    {
+        try
+        {
+            await Task.Delay(BackgroundEventRetryDelay, _disposing.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (Volatile.Read(ref _disposed) != 0)
+        {
+            // Dispose() canceled the retry pause; MayRetryEvent() returns false immediately.
+        }
+        catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
+        {
+            // Dispose() disposed _disposing concurrently with reading its token.
+        }
+    }
+
+    private bool MayRetryEvent() => Volatile.Read(ref _disposed) == 0 && IsRouteClosed(EventsOperation);
+
+    private bool IsRouteClosed(string operation) =>
+        _breakers[operation].Breaker is not StoreCircuitBreaker storeBreaker || storeBreaker.IsClosed();
+
+    private static string[] SensitiveIpTokens(string ip)
+    {
+        var escaped = Uri.EscapeDataString(ip);
+        return string.Equals(escaped, ip, StringComparison.OrdinalIgnoreCase) ? new[] { ip } : new[] { ip, escaped };
+    }
 
     private async Task<EventResult> SendEventCoreAsync(OutcomeEvent outcome, DateTimeOffset? occurredAt, CancellationToken cancellationToken)
     {
@@ -647,10 +727,10 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
             attributes.PhonePrefix = PhoneNumbers.GetSafePrefix(e164, _options.PhonePrefixDigits);
             attributes.PhoneCountryIso = PhoneNumbers.GetCountryIso(e164);
         }
-        else if (!string.IsNullOrEmpty(request.PhoneNumber))
+        else if (!string.IsNullOrWhiteSpace(request.PhoneNumber))
         {
             _log.Log(
-                ArgusLogLevel.Debug,
+                _phoneWarnings.TryEnter(_clock()) ? ArgusLogLevel.Warning : ArgusLogLevel.Debug,
                 "argus: phone number could not be normalized, phone signals omitted",
                 ("event_type", eventName));
         }

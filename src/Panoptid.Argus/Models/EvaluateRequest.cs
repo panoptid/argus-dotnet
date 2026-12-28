@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text.Json.Serialization;
 
 namespace Panoptid.Argus;
 
@@ -117,9 +118,15 @@ public sealed class ArgusAttestation
 /// </summary>
 /// <remarks>
 /// A malformed optional value, such as a broken JA4, is left out of the request: it costs that
-/// signal, never the whole evaluation. <see cref="ToString"/> masks the identifiers and the IP
-/// address.
+/// signal, never the whole evaluation. <see cref="ToString"/> and <c>System.Text.Json</c>
+/// serialization (including source-generated <see cref="JsonSerializerContext"/>s) mask
+/// <see cref="IpAddress"/>, <see cref="PhoneNumber"/>, <see cref="AccountId"/>,
+/// <see cref="DeviceId"/>, <see cref="IdempotencyKey"/>, invalid <see cref="CustomChannel"/> values,
+/// and <see cref="Context"/> values so accidental structured <c>System.Text.Json</c> logging cannot
+/// expose end-user data; deserializing an <see cref="EvaluateRequest"/> from JSON throws
+/// <see cref="NotSupportedException"/> because redacted output cannot be round-tripped.
 /// </remarks>
+[JsonConverter(typeof(EvaluateRequestRedactingJsonConverter))]
 public sealed class EvaluateRequest
 {
     /// <summary>

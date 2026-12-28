@@ -13,13 +13,21 @@ internal sealed class InMemoryCircuitBreakerStore : ICircuitBreakerStore
 
     public InMemoryCircuitBreakerStore(Func<DateTimeOffset> clock) => _clock = clock;
 
-    public ValueTask<CircuitBreakerState> LoadAsync(string key, CancellationToken cancellationToken)
+    public ValueTask<CircuitBreakerState> LoadAsync(string key, CancellationToken cancellationToken) =>
+        new(Peek(key));
+
+    internal CircuitBreakerState Peek(string key)
     {
         lock (_entries)
         {
-            return new ValueTask<CircuitBreakerState>(Current(key, _clock()).State);
+            return Current(key, _clock()).State;
         }
     }
+
+    internal void RaiseFailures(string key, int minimumFailures, TimeSpan timeToLive) =>
+        Update(key, timeToLive, state => new CircuitBreakerState(
+            Math.Max(state.Failures, minimumFailures),
+            state.OpenUntil));
 
     public ValueTask<int> AddFailureAsync(string key, TimeSpan timeToLive, CancellationToken cancellationToken) =>
         new(Update(key, timeToLive, state => new CircuitBreakerState(state.Failures + 1, state.OpenUntil)).Failures);

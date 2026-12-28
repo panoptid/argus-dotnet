@@ -235,5 +235,141 @@ public sealed class EventTests
         Assert.True(f.Client.TryQueueEvent(new OutcomeEvent(OutcomeType.OtpVerify, TestData.DecisionId)));
         await f.Client.FlushAsync();
         Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "http_500"));
+        Assert.Equal(1, f.Client.DroppedEventCount);
+    }
+
+    [Fact]
+    public async Task Background_event_retries_once_after_250ms_on_transport_error_while_breaker_closed()
+    {
+        var attempts = 0;
+        var times = new List<long>();
+        using var http = new System.Net.Http.HttpClient(new DelegateHandler(_ =>
+        {
+            times.Add(System.Diagnostics.Stopwatch.GetTimestamp());
+            return Interlocked.Increment(ref attempts) == 1
+                ? throw new System.Net.Http.HttpRequestException(
+                    "connect refused",
+                    new System.Net.WebException("connect", System.Net.WebExceptionStatus.ConnectFailure))
+                : DelegateHandler.Json(TestData.AcceptedBody, System.Net.HttpStatusCode.Accepted);
+        }));
+        await using var f = await Fixture.StartAsync(Accept, replace: d => d.HttpClient = http);
+
+        Assert.True(f.Client.TryQueueEvent(new OutcomeEvent(OutcomeType.OtpVerify, TestData.DecisionId)));
+        await f.Client.FlushAsync();
+
+        Assert.Equal(2, attempts);
+        Assert.Equal(0, f.Client.DroppedEventCount);
+        var gapMs = (times[1] - times[0]) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        Assert.True(gapMs >= 200, $"expected ~250ms retry pause, got {gapMs:0.0} ms");
+    }
+
+    [Fact]
+    public async Task Background_event_does_not_retry_when_breaker_opens_and_counts_post_queue_failures()
+    {
+        var attempts = 0;
+        using var http = new System.Net.Http.HttpClient(new DelegateHandler(_ =>
+        {
+            Interlocked.Increment(ref attempts);
+            throw new System.Net.Http.HttpRequestException(
+                "connect refused",
+                new System.Net.WebException("connect", System.Net.WebExceptionStatus.ConnectFailure));
+        }));
+        await using var f = await Fixture.StartAsync(
+            Accept,
+            o => o.BreakerFailureThreshold = 1,
+            d => d.HttpClient = http);
+
+        // First attempt trips the breaker (threshold 1), so no 250ms retry is sent.
+        Assert.True(f.Client.TryQueueEvent(new OutcomeEvent(OutcomeType.OtpVerify, TestData.DecisionId)));
+        await f.Client.FlushAsync();
+        Assert.Equal(1, attempts);
+        Assert.Equal(1, f.Client.DroppedEventCount);
+
+        // Next queued event hits BreakerOpen post-queue and is counted as dropped.
+        Assert.True(f.Client.TryQueueEvent(new OutcomeEvent(OutcomeType.OtpVerify, TestData.DecisionId)));
+        await f.Client.FlushAsync();
+        Assert.Equal(1, attempts);
+        Assert.Equal(2, f.Client.DroppedEventCount);
+    }
+
+    [Fact]
+    public async Task Background_event_is_not_retried_after_Dispose()
+    {
+        var attempts = 0;
+        using var http = new System.Net.Http.HttpClient(new DelegateHandler(_ =>
+        {
+            Interlocked.Increment(ref attempts);
+            throw new System.Net.Http.HttpRequestException("refused");
+        }));
+        await using var f = await Fixture.StartAsync(Accept, replace: d => d.HttpClient = http);
+        Assert.True(f.Client.TryQueueEvent(new OutcomeEvent(OutcomeType.OtpVerify, TestData.DecisionId)));
+        while (f.Logs.Count(ArgusLogLevel.Warning, "no usable answer") == 0)
+        {
+            await Task.Delay(5);
+        }
+        f.Client.Dispose();
+        await f.Client.FlushAsync();
+        Assert.Equal((1, 1L), (attempts, f.Client.DroppedEventCount));
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning));
+        Assert.Equal(0, f.Logs.Count(ArgusLogLevel.Error));
+    }
+
+    [Fact]
+    public async Task Blank_decision_id_is_skipped_before_queue_and_drop_accounting()
+    {
+        using var release = new SemaphoreSlim(0);
+        var f = await Fixture.StartAsync(
+            async context =>
+            {
+                await release.WaitAsync();
+                await Accept(context);
+            },
+            o => o.MaxBackgroundEvents = 1);
+        try
+        {
+            // Blank decision ids never consume a slot and never increment DroppedEventCount.
+            foreach (var blank in new[] { null, "", "   \t\n" })
+            {
+                Assert.False(f.Client.TryQueueEvent(new OutcomeEvent(OutcomeType.OtpVerify, blank)));
+            }
+            Assert.Equal(0, f.Client.DroppedEventCount);
+
+            // Fill the single queue slot with a real decision id.
+            Assert.True(f.Client.TryQueueEvent(new OutcomeEvent(OutcomeType.OtpVerify, TestData.DecisionId)));
+
+            // Even while the queue is full, blank decision ids are ignored and never counted as drops.
+            foreach (var blank in new[] { null, "", "  " })
+            {
+                Assert.False(f.Client.TryQueueEvent(new OutcomeEvent(OutcomeType.OtpVerify, blank)));
+            }
+            Assert.Equal(0, f.Client.DroppedEventCount);
+            Assert.Equal(0, f.Logs.Count(ArgusLogLevel.Warning));
+
+            release.Release();
+            await f.Client.FlushAsync();
+            Assert.Equal(1, f.Server.RequestCount);
+        }
+        finally
+        {
+            await f.DisposeAsync();
+        }
+
+        // Even after disposal, blank decision ids are not counted as drops.
+        Assert.False(f.Client.TryQueueEvent(new OutcomeEvent(OutcomeType.OtpVerify, "  ")));
+        Assert.Equal(0, f.Client.DroppedEventCount);
+    }
+
+    [Fact]
+    public async Task Accepted_false_202_is_not_counted_as_dropped_whereas_503_is()
+    {
+        await using var f = await Fixture.StartAsync(StubServer.Reply(202, """{"accepted":false,"deduplicated":false}"""));
+        Assert.True(f.Client.TryQueueEvent(new OutcomeEvent(OutcomeType.OtpVerify, TestData.DecisionId)));
+        await f.Client.FlushAsync();
+        Assert.Equal(0, f.Client.DroppedEventCount);
+
+        f.Server.Respond(StubServer.Reply(503));
+        Assert.True(f.Client.TryQueueEvent(new OutcomeEvent(OutcomeType.OtpVerify, TestData.DecisionId)));
+        await f.Client.FlushAsync();
+        Assert.Equal(1, f.Client.DroppedEventCount);
     }
 }

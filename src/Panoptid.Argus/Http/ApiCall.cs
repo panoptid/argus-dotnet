@@ -60,6 +60,12 @@ internal sealed class ApiCall<T>
     public bool Authorize { get; set; } = true;
 
     /// <summary>
+    /// Additional call-scoped sensitive values (such as an end-user IP address in the path) that must
+    /// be masked from transport errors and logs.
+    /// </summary>
+    public string[]? SensitiveTokens { get; set; }
+
+    /// <summary>
     /// What is left of <see cref="Timeout"/> for the HTTP exchange, after the circuit breaker took its
     /// share. Argus always gets at least half of it, so that a slow breaker is never blamed on Argus.
     /// </summary>

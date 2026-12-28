@@ -18,6 +18,12 @@ public sealed class EvaluateTests
 {
     private static readonly RequestDelegate Allow = StubServer.Reply(200, TestData.AllowBody);
 
+    private static readonly JsonSerializerOptions CamelIgnoreNullJson = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+    };
+
     [Fact]
     public async Task The_request_on_the_wire()
     {
@@ -667,6 +673,88 @@ public sealed class EvaluateTests
         Assert.Contains("IpAddress = " + ArgusSdk.Redacted, request.ToString(), StringComparison.Ordinal);
         Assert.Contains("IpAddress = ,", new EvaluateRequest().ToString(), StringComparison.Ordinal);
         Assert.Contains("CustomChannel = ,", new EvaluateRequest().ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task EvaluateRequest_json_serialization_masks_sensitive_fields_without_affecting_wire_payload()
+    {
+        var request = TestData.FullRequest();
+        request.MarketCountryIso = "ID";
+        request.Context = new Dictionary<string, string?>
+        {
+            ["brand"] = "acme-secret-brand",
+            ["empty_val"] = "",
+            ["null_val"] = null,
+        };
+
+        var json = JsonSerializer.Serialize(request);
+        TestData.AssertNoLeaks(json);
+        Assert.DoesNotContain(TestData.Ip, json, StringComparison.Ordinal);
+        Assert.DoesNotContain("acme-secret-brand", json, StringComparison.Ordinal);
+        Assert.DoesNotContain("otp-1", json, StringComparison.Ordinal);
+
+        using (var doc = JsonDocument.Parse(json))
+        {
+            var root = doc.RootElement;
+            Assert.Equal(ArgusSdk.Redacted, root.GetProperty("IpAddress").GetString());
+            Assert.Equal(ArgusSdk.Redacted, root.GetProperty("PhoneNumber").GetString());
+            Assert.Equal(ArgusSdk.Redacted, root.GetProperty("AccountId").GetString());
+            Assert.Equal(ArgusSdk.Redacted, root.GetProperty("DeviceId").GetString());
+            Assert.Equal(ArgusSdk.Redacted, root.GetProperty("IdempotencyKey").GetString());
+            Assert.Equal("ID", root.GetProperty("MarketCountryIso").GetString());
+            Assert.Equal("sms", root.GetProperty("Channel").GetString());
+            Assert.Equal(TestData.Ja4, root.GetProperty("Ja4").GetString());
+            Assert.Equal("evt_1", root.GetProperty("EventId").GetString());
+            var context = root.GetProperty("Context");
+            Assert.Equal(ArgusSdk.Redacted, context.GetProperty("brand").GetString());
+            Assert.Equal(string.Empty, context.GetProperty("empty_val").GetString());
+            Assert.Equal(JsonValueKind.Null, context.GetProperty("null_val").ValueKind);
+        }
+
+        // Invalid CustomChannel values are masked too; deserialization refuses to corrupt round-trips.
+        request.CustomChannel = TestData.Account;
+        var invalidChannelJson = JsonSerializer.Serialize(request, CamelIgnoreNullJson);
+        TestData.AssertNoLeaks(invalidChannelJson);
+        using (var doc = JsonDocument.Parse(invalidChannelJson))
+        {
+            Assert.Equal(ArgusSdk.Redacted, doc.RootElement.GetProperty("customChannel").GetString());
+        }
+        Assert.Throws<NotSupportedException>(() => JsonSerializer.Deserialize<EvaluateRequest>(json));
+
+        // Internal wire serialization for HTTP /v1/evaluate still sends exact canonical values and hashes.
+        request.CustomChannel = null;
+        await using var f = await Fixture.StartAsync(Allow);
+        var decision = await f.Client.EvaluateOtpSendAsync(request);
+        Assert.False(decision.FailOpen, decision.Error?.Message);
+        var wire = Body(f);
+        Assert.Equal(TestData.Ip, wire["ip"]!.GetValue<string>());
+        Assert.Equal(TestData.PhoneHash, wire["entities"]!["phone_hash"]!.GetValue<string>());
+        Assert.Equal(TestData.AccountHash, wire["entities"]!["account_hash"]!.GetValue<string>());
+        Assert.Equal(TestData.DeviceHash, wire["entities"]!["device_hash"]!.GetValue<string>());
+        Assert.Equal("acme-secret-brand", wire["attributes"]!["context"]!["brand"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Unnormalizable_phone_logs_throttled_warnings()
+    {
+        await using var f = await Fixture.StartAsync(Allow);
+        for (var i = 0; i < 4; i++)
+        {
+            var d = await f.Client.EvaluateOtpSendAsync(new EvaluateRequest { IpAddress = TestData.Ip, PhoneNumber = "bad-phone-12345" });
+            Assert.False(d.FailOpen);
+        }
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "phone number could not be normalized"));
+        Assert.Equal(3, f.Logs.Count(ArgusLogLevel.Debug, "phone number could not be normalized"));
+        Assert.DoesNotContain("12345", f.Logs.ToString(), StringComparison.Ordinal);
+
+        // Blank/whitespace phone numbers do not warn.
+        f.Clock.Advance(61);
+        await f.Client.EvaluateOtpSendAsync(new EvaluateRequest { IpAddress = TestData.Ip, PhoneNumber = "   " });
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "phone number could not be normalized"));
+
+        // After the throttle window, another unnormalizable phone warns once more.
+        await f.Client.EvaluateOtpSendAsync(new EvaluateRequest { IpAddress = TestData.Ip, PhoneNumber = "12" });
+        Assert.Equal(2, f.Logs.Count(ArgusLogLevel.Warning, "phone number could not be normalized"));
     }
 
     [Fact]

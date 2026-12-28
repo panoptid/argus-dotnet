@@ -19,6 +19,8 @@ internal sealed class DoctorOptions
 
     public int Samples { get; set; } = 20;
 
+    public bool NoNetwork { get; set; }
+
     /// <summary>Adjusts the HTTP handler, for tests.</summary>
     public Action<SocketsHttpHandler>? ConfigureHandler { get; set; }
 }

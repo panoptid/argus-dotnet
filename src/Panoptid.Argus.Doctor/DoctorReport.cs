@@ -25,11 +25,22 @@ internal sealed record Check(string Id, string Status, string Message);
 internal sealed record Latency(long ColdConnectP95, long ColdTotalP95, long KeepAliveP95);
 
 /// <summary>Timeouts in milliseconds.</summary>
-internal sealed record Recommendation(long ConnectTimeout, long EvaluateTimeout, long EventsTimeout);
+internal sealed record Recommendation(
+    long ConnectTimeout,
+    [property: JsonPropertyName("eval_timeout")] long EvaluateTimeout,
+    long EventsTimeout);
 
 /// <summary>Everything argus-doctor found out.</summary>
 internal sealed class DoctorReport
 {
+    public const int CurrentSchemaVersion = 2;
+
+    public const string SdkName = "argus-dotnet";
+
+    public int SchemaVersion { get; init; } = CurrentSchemaVersion;
+
+    public string Sdk { get; init; } = SdkName;
+
     public string Version { get; init; } = ArgusSdk.Version;
 
     public string BaseUrl { get; set; } = string.Empty;
@@ -44,12 +55,13 @@ internal sealed class DoctorReport
     [JsonPropertyName("recommended_timeouts_ms")]
     public Recommendation? Recommendation { get; set; }
 
-    public void Add(string id, string status, string message) => Checks.Add(new Check(id, status, message));
+    public void Add(string id, string status, string message) =>
+        Checks.Add(new Check(id, status, Redactor.Sanitize(message)));
 
     public async Task PrintAsync(TextWriter output)
     {
-        await output.WriteLineAsync($"PanoptID Argus doctor (argus-dotnet {Version})");
-        await output.WriteLineAsync($"Endpoint: {BaseUrl}");
+        await output.WriteLineAsync($"PanoptID Argus doctor ({Sdk} {Version})");
+        await output.WriteLineAsync($"Endpoint: {Redactor.Sanitize(BaseUrl)}");
         await output.WriteLineAsync();
         foreach (var check in Checks)
         {
@@ -60,7 +72,7 @@ internal sealed class DoctorReport
                 CheckStatus.Warn => "[WARN]",
                 _ => "[FAIL]",
             };
-            await output.WriteLineAsync($"{label} {check.Id,-12} {check.Message}");
+            await output.WriteLineAsync($"{label} {check.Id,-12} {Redactor.Sanitize(check.Message)}");
         }
         if (Recommendation is { } timeouts)
         {

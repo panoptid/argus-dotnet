@@ -100,7 +100,7 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
 
     public async ValueTask<CircuitBreakerPermit> AcquireAsync(CancellationToken cancellationToken)
     {
-        var state = await _store.LoadAsync(_key, CancellationToken.None).ConfigureAwait(false);
+        var state = await _store.LoadAsync(_key, cancellationToken).ConfigureAwait(false);
         if (IsOpen(state))
         {
             AnnounceSkip(state.OpenUntil);
@@ -115,6 +115,21 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
             return CircuitBreakerPermit.Allowed;
         }
         return Interlocked.CompareExchange(ref _probing, 1, 0) == 0 ? CircuitBreakerPermit.Probe : CircuitBreakerPermit.Denied;
+    }
+
+    /// <summary>
+    /// Tells whether this process sees the breaker as closed without querying a shared store or taking
+    /// a probe slot.
+    /// </summary>
+    internal bool IsClosed()
+    {
+        var state = _store switch
+        {
+            InMemoryCircuitBreakerStore memory => memory.Peek(_key),
+            ResilientCircuitBreakerStore resilient => resilient.PeekLocal(_key),
+            _ => default,
+        };
+        return state.Failures < _threshold && !IsOpen(state);
     }
 
     public async ValueTask ReportAsync(CircuitBreakerPermit permit, CircuitBreakerOutcome outcome)

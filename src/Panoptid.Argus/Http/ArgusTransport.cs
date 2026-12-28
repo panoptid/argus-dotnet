@@ -74,7 +74,8 @@ internal sealed class ArgusTransport : IDisposable
             return request;
         }
 
-        var (response, failure) = await SendAsync(call.Operation, CreateRequest, call.IsRepeatable, call.Timeout, call.Remaining(), cancellationToken)
+        var (response, failure) = await SendAsync(
+                call.Operation, CreateRequest, call.IsRepeatable, call.Timeout, call.Remaining(), call.SensitiveTokens, cancellationToken)
             .ConfigureAwait(false);
         if (failure is not null)
         {
@@ -82,7 +83,7 @@ internal sealed class ArgusTransport : IDisposable
         }
         if (response.Status != call.ExpectedStatus)
         {
-            return UnexpectedStatus<T>(call.Operation, response);
+            return UnexpectedStatus<T>(call.Operation, response, call.SensitiveTokens);
         }
         var value = Parse(response.Body, call.ResponseType);
         return value is not null && call.IsValid(value)
@@ -100,13 +101,14 @@ internal sealed class ArgusTransport : IDisposable
             repeatable: false,
             timeout,
             timeout,
+            sensitiveTokens: null,
             cancellationToken).ConfigureAwait(false);
         var duration = Elapsed(started);
         if (failure is null)
         {
             if (response.Status != HttpStatusCode.OK)
             {
-                failure = UnexpectedStatus<object>(operation, response).Failure;
+                failure = UnexpectedStatus<object>(operation, response, sensitiveTokens: null).Failure;
             }
             else if (!IsOk(response.Body))
             {
@@ -145,6 +147,7 @@ internal sealed class ArgusTransport : IDisposable
     /// <param name="repeatable">Whether a lost connection may be answered with one more attempt.</param>
     /// <param name="timeout">The configured timeout, which decides whether a cancellation counts against Argus.</param>
     /// <param name="budget">How long the exchange may take.</param>
+    /// <param name="sensitiveTokens">Additional call-scoped sensitive tokens to redact from errors.</param>
     /// <param name="cancellationToken">The token of the caller.</param>
     private async Task<(Response Response, ArgusException? Failure)> SendAsync(
         string operation,
@@ -152,6 +155,7 @@ internal sealed class ArgusTransport : IDisposable
         bool repeatable,
         TimeSpan timeout,
         TimeSpan budget,
+        string[]? sensitiveTokens,
         CancellationToken cancellationToken)
     {
         var started = Stopwatch.GetTimestamp();
@@ -184,7 +188,7 @@ internal sealed class ArgusTransport : IDisposable
         }
         catch (Exception e)
         {
-            return (default, Failed(operation, e, Elapsed(started), timeout, deadline.IsCancellationRequested, cancellationToken));
+            return (default, Failed(operation, e, Elapsed(started), timeout, deadline.IsCancellationRequested, sensitiveTokens, cancellationToken));
         }
         finally
         {
@@ -277,6 +281,7 @@ internal sealed class ArgusTransport : IDisposable
         TimeSpan elapsed,
         TimeSpan timeout,
         bool ended,
+        string[]? sensitiveTokens,
         CancellationToken cancellationToken)
     {
         if (cancellationToken.IsCancellationRequested && elapsed < TimeSpan.FromTicks(timeout.Ticks / 2))
@@ -297,11 +302,12 @@ internal sealed class ArgusTransport : IDisposable
         var message = exception.InnerException is { } inner && !exception.Message.Contains(inner.Message)
             ? $"{exception.Message} {inner.Message}"
             : exception.Message;
+        var redactor = RedactorFor(sensitiveTokens);
         return new ArgusException(
             operation,
             ArgusReasons.TransportError,
-            _redactor.Redact(message),
-            innerException: _redactor.Vet(exception));
+            redactor.Redact(message),
+            innerException: redactor.Vet(exception));
     }
 
     /// <summary>Reads a response, up to <see cref="MaxResponseBytes"/>.</summary>
@@ -373,7 +379,10 @@ internal sealed class ArgusTransport : IDisposable
     private static TimeSpan Elapsed(long started) =>
         TimeSpan.FromSeconds((Stopwatch.GetTimestamp() - started) / (double)Stopwatch.Frequency);
 
-    private ApiResult<T> UnexpectedStatus<T>(string operation, Response response)
+    private Redactor RedactorFor(string[]? sensitiveTokens) =>
+        sensitiveTokens is { Length: > 0 } ? _redactor.WithIgnoreCase(sensitiveTokens) : _redactor;
+
+    private ApiResult<T> UnexpectedStatus<T>(string operation, Response response, string[]? sensitiveTokens)
         where T : class
     {
         var status = (int)response.Status;
@@ -396,7 +405,7 @@ internal sealed class ArgusTransport : IDisposable
         }
         else
         {
-            detail = _redactor.Redact(problem!.ToString());
+            detail = RedactorFor(sensitiveTokens).Redact(problem!.ToString());
         }
         return new ApiResult<T>(new ArgusException(operation, reason, detail, status, problem), retryAfter);
     }

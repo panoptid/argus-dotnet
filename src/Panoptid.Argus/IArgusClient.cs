@@ -113,12 +113,16 @@ public interface IArgusClient
     /// depend on the request that caused it: it goes on after the response has been sent.
     /// </summary>
     /// <remarks>
-    /// It never blocks and never throws. Call <see cref="FlushAsync"/>, or dispose the client
-    /// asynchronously, before the process exits; otherwise reports in flight are lost.
+    /// It never blocks and never throws. A report that fails with a transport error is retried once
+    /// after 250 ms while the events circuit breaker is closed. Reports with a blank
+    /// <see cref="OutcomeEvent.DecisionId"/> are skipped immediately without consuming a queue slot.
+    /// Call <see cref="FlushAsync"/>, or dispose the client asynchronously, before the process exits;
+    /// otherwise reports in flight are lost.
     /// </remarks>
     /// <param name="outcome">What happened.</param>
     /// <returns>
-    /// <see langword="false"/> when nothing was queued: the client is disabled or disposed, or
+    /// <see langword="false"/> when nothing was queued: the client is disabled or disposed,
+    /// <see cref="OutcomeEvent.DecisionId"/> is blank, or
     /// <see cref="ArgusClientOptions.MaxBackgroundEvents"/> reports are in flight already.
     /// </returns>
     bool TryQueueEvent(OutcomeEvent outcome);

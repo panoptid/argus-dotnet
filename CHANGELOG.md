@@ -7,6 +7,73 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- `argus-doctor --no-network` flag to validate runtime, HMAC-SHA256 test vectors,
+  `ARGUS_HMAC_SECRET` length, and endpoint URL without making network calls (always
+  emits the skipped `network` check even when endpoint config validation fails).
+- Single 250 ms retry for background outcome reports (`TryQueueEvent`) on transient
+  transport errors while the events circuit breaker is closed (canceled on `Dispose()` so
+  no post-dispose request or warning fires).
+
+### Changed
+
+- **Breaking (JSON serialization of `EvaluateRequest`):** `System.Text.Json`
+  serialization of `EvaluateRequest` (both reflection-based and source-generated
+  `JsonSerializerContext`s / Native AOT) now masks `IpAddress`, `PhoneNumber`,
+  `AccountId`, `DeviceId`, `IdempotencyKey`, invalid `CustomChannel` values, and
+  `Context` values so accidental structured `System.Text.Json` logging cannot expose
+  end-user data; deserializing `EvaluateRequest` from JSON throws `NotSupportedException`.
+  Internal HTTP wire serialization is unaffected.
+- Exposed `EvaluateRequestRedactingJsonConverter`, `SecretJsonConverter`, and
+  `ArgusVerdictJsonConverter` as `public` with `[EditorBrowsable(EditorBrowsableState.Never)]`
+  so external source-generated `JsonSerializerContext`s can serialize `EvaluateRequest`,
+  `ArgusClientOptions`, and `ArgusDecision` without compile errors, runtime failures, or
+  unmasked secrets.
+- **Breaking (`argus-doctor --json`):** Updated JSON output to canonical cross-SDK
+  **schema v2**: added `schema_version` (`2`) and `sdk` (`"argus-dotnet"`), renamed
+  `recommended_timeouts_ms.evaluate_timeout` to `recommended_timeouts_ms.eval_timeout`,
+  and aligned `--no-network` check emission across SDKs. `latency_ms.keep_alive_p95` is
+  populated by `argus-dotnet` when network probes run and is optional across SDKs in
+  schema v2.
+- `ArgusClient.DroppedEventCount` now includes post-queue background delivery failures
+  (such as an open circuit breaker, non-202 response, or transport error after the retry)
+  in addition to queue-full and disposed refusals. Blank/whitespace `DecisionId` reports
+  are skipped before queue and drop accounting.
+- Aligned `ArgusClientOptions.NetIntelTimeout` default to `1 s` (previously `500 ms`) to
+  match the other official SDKs.
+- Unnormalizable phone numbers in `EvaluateRequest` now log at throttled `Warning` level
+  (at most once per minute, then `Debug`) instead of unthrottled `Debug`.
+
+### Fixed
+
+- `StoreCircuitBreaker` and `ResilientCircuitBreakerStore` now honor the caller's
+  `CancellationToken` in `AcquireAsync`/`LoadAsync`, mirror failures and valid open state
+  into process memory even while a shared store is healthy (ignoring shared open periods
+  longer than the breaker's maximum honored duration so stale/corrupt entries cannot hide
+  a valid local open period), and stop starting new shared store operations while at least
+  8 abandoned in-flight operations are still running (`MaxAbandonedStoreOps`, a soft cap
+  matching `argus-go`) to prevent sustained thread-pool exhaustion under a hung
+  distributed cache.
+
+### Security
+
+- Fixed external source-generated `System.Text.Json` serialization (`JsonSerializerContext`)
+  of `ArgusClientOptions` so `ApiKey` and `HmacSecret` are masked (previously
+  `SecretJsonConverter` was `internal` and ignored by external source generators).
+- `Redactor` now strips ANSI/CSI/OSC escape sequences (in linear time, avoiding
+  catastrophic backtracking on hostile 8-bit OSC input), non-whitespace control
+  characters, and Unicode format (`Cf`) characters (including Bidi overrides), walks
+  `AggregateException.InnerExceptions` recursively with ancestor-based cycle and depth
+  guards in `Vet`, and masks phone-like sequences inside `MaskSecrets`.
+- `GetNetIntelAsync` and `LookupAsync` now mask the target end-user IP address (and its
+  percent-encoded form) from transport errors, HTTP error titles, logs, and
+  `ArgusException` messages.
+- `argus-doctor` now sanitizes server-supplied strings (including ASN `Organization` and
+  error details) before writing to JSON reports or `Console.Out`.
+- Aligned `SECURITY.md` with organization policy (`security@panoptid.online`, private
+  reporting only without public-issue fallback, and 48-hour acknowledgement SLA).
+
 ## [1.5.0] - 2026-12-27
 
 ### Added
