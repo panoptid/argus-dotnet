@@ -54,8 +54,13 @@ internal sealed class ArgusDoctor
         }
         await using (client)
         {
-            report.BaseUrl = client.EffectiveOptions.BaseUrl;
+            report.BaseUrl = Redactor.Sanitize(client.EffectiveOptions.BaseUrl);
             report.Add("config", CheckStatus.Ok, "The endpoint URL is acceptable.");
+            if (_options.NoNetwork)
+            {
+                report.Add("network", CheckStatus.Info, "Network checks skipped (--no-network).");
+                return report;
+            }
             if (await CheckHealthAsync(report, client, cancellationToken))
             {
                 await CheckLatencyAsync(report, client, cancellationToken);
@@ -185,7 +190,7 @@ internal sealed class ArgusDoctor
     }
 
     /// <summary>Returns false when there is no point in going on.</summary>
-    private static async Task<bool> CheckHealthAsync(DoctorReport report, ArgusClient client, CancellationToken cancellationToken)
+    private async Task<bool> CheckHealthAsync(DoctorReport report, ArgusClient client, CancellationToken cancellationToken)
     {
         var health = await client.HealthCheckAsync(cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
@@ -196,7 +201,8 @@ internal sealed class ArgusDoctor
         }
         if (health.StatusCode is null)
         {
-            report.Add("health", CheckStatus.Fail, $"No answer from {report.BaseUrl}: {health.Error?.Detail}");
+            var detail = _redactor.Redact(health.Error?.Detail ?? string.Empty);
+            report.Add("health", CheckStatus.Fail, $"No answer from {report.BaseUrl}: {detail}");
             return false;
         }
         if (health.StatusCode == 503)
@@ -277,7 +283,12 @@ internal sealed class ArgusDoctor
                 report.Add("api-key", CheckStatus.Warn, $"No API key was given, yet {route} answered 200. Is this an Argus endpoint?");
                 return;
             }
-            var network = intel.Network is { } found ? $" (AS{found.Asn} {found.Organization})" : string.Empty;
+            var network = string.Empty;
+            if (intel.Network is { } found)
+            {
+                var organization = _redactor.Redact(found.Organization ?? string.Empty, maxLength: 80).Trim();
+                network = organization.Length > 0 ? $" (AS{found.Asn} {organization})" : $" (AS{found.Asn})";
+            }
             report.Add("api-key", CheckStatus.Ok, $"API key accepted; {route} answered{network}.");
         }
         catch (ArgusException e)
@@ -293,7 +304,7 @@ internal sealed class ArgusDoctor
                     "No API key was given (ARGUS_API_KEY): key not checked. The endpoint asks for one, as expected."),
                 401 or 403 => (CheckStatus.Fail, $"API key rejected with HTTP {e.StatusCode}."),
                 429 => (CheckStatus.Warn, "Rate limited: key not verified. Try again with fewer --samples."),
-                _ => (CheckStatus.Fail, $"Key not verified: {e.Message}"),
+                _ => (CheckStatus.Fail, $"Key not verified: {_redactor.Redact(e.Message)}"),
             };
             report.Add("api-key", status, message);
         }

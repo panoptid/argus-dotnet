@@ -26,6 +26,15 @@ public sealed class RedactorTests
     [InlineData("call 0812\t0000\t0123 now", "call ***REDACTED*** now")]
     [InlineData("call 0812\u20130000\u20130123 now", "call ***REDACTED*** now")]
     [InlineData("%2B6281200000123", "%2B***REDACTED***")]
+    // ANSI/CSI/OSC escapes, non-whitespace controls, and Unicode Format (Cf) Bidi overrides are stripped.
+    [InlineData("\x1b[31merror\x1b[0m", "error")]
+    [InlineData("\x1b]0;spoofed title\x07safe", "safe")]
+    [InlineData("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\", "link")]
+    [InlineData("\u009b31m8-bit csi\u009b0m", "8-bit csi")]
+    [InlineData("evil\u202ecorp", "evilcorp")]
+    [InlineData("a\u202ab\u202bc\u202cd\u202de\u202ef\u2066g\u2067h\u2068i\u2069j\u200ek\u200fl\u061cm", "abcdefghijklm")]
+    [InlineData("null\0bell\x07ok", "nullbellok")]
+    [InlineData("split s3\x1b[31mcret and +1202\u202e5550100", "split ***REDACTED*** and ***REDACTED***")]
     // What diagnostics need stays.
     [InlineData("Connection refused (127.0.0.1:41234)", "Connection refused (127.0.0.1:41234)")]
     [InlineData("no route to 203.0.113.42:443", "no route to 203.0.113.42:443")]
@@ -57,7 +66,56 @@ public sealed class RedactorTests
         Assert.Null(Redactor.Vet(new InvalidOperationException("outer", new TimeoutException("+12025550100"))));
         Assert.Null(Redactor.Vet(new InvalidOperationException("outer", new TimeoutException("dialing (202) 555-0100"))));
         Assert.Null(Redactor.Vet(new InvalidOperationException("number +62 812\n0000 0123")));
+        Assert.Null(Redactor.Vet(new InvalidOperationException("ansi \x1b[31mred\x1b[0m")));
+        Assert.Null(Redactor.Vet(new InvalidOperationException("bidi \u202espoof")));
         var connection = new System.Net.Http.HttpRequestException("Connection refused (127.0.0.1:41234)");
         Assert.Same(connection, Redactor.Vet(connection));
+    }
+
+    [Fact]
+    public void Vet_walks_aggregate_inner_exceptions_with_depth_and_cycle_guards()
+    {
+        var safeAggregate = new AggregateException(
+            "outer",
+            new TimeoutException("first"),
+            new InvalidOperationException("second"));
+        Assert.Same(safeAggregate, Redactor.Vet(safeAggregate));
+
+        // Shared inner exception references (DAG) are handled via the visited set.
+        var sharedInner = new TimeoutException("shared");
+        var diamond = new AggregateException("outer", sharedInner, sharedInner);
+        Assert.Same(diamond, Redactor.Vet(diamond));
+
+        var secretInSecond = new AggregateException(
+            "outer",
+            new TimeoutException("first"),
+            new InvalidOperationException("leaked s3cret"));
+        Assert.Null(Redactor.Vet(secretInSecond));
+
+        var phoneInSecond = new AggregateException(
+            "outer",
+            new TimeoutException("first"),
+            new InvalidOperationException("dialed +1 (202) 555-0100"));
+        Assert.Null(Redactor.Vet(phoneInSecond));
+
+        var nestedPhone = new AggregateException(
+            "outer",
+            new TimeoutException("first"),
+            new AggregateException("nested", new TimeoutException("ok"), new InvalidOperationException("call +62 812\u202e0000 0123")));
+        Assert.Null(Redactor.Vet(nestedPhone));
+
+        // Deeper than the traversal guard fails closed (null) instead of risking a stack overflow.
+        Exception deep = new InvalidOperationException("leaf");
+        for (var i = 0; i < 40; i++)
+        {
+            deep = new InvalidOperationException("layer", deep);
+        }
+        Assert.Null(Redactor.Vet(deep));
+
+        // Extra case-insensitive tokens (such as a target IPv6 address) are masked in Redact and vetted in Vet.
+        var withIp = Redactor.WithIgnoreCase("2001:db8::1", "2001%3Adb8%3A%3A1");
+        Assert.Equal("GET /lookup/***REDACTED*** failed", withIp.Redact("GET /lookup/2001:DB8::1 failed"));
+        Assert.Equal("GET /lookup/***REDACTED*** failed", withIp.Redact("GET /lookup/2001%3adb8%3a%3a1 failed"));
+        Assert.Null(withIp.Vet(new AggregateException("outer", new TimeoutException("ok"), new InvalidOperationException("for 2001:DB8::1"))));
     }
 }

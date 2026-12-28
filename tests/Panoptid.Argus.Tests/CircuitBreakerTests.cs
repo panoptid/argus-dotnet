@@ -603,6 +603,119 @@ public sealed class CircuitBreakerTests
         await f.ExpectAsync(null, reached: true);
     }
 
+    [Fact]
+    public async Task Canceled_token_returns_immediately_without_waiting_on_shared_store()
+    {
+        var store = new BrokenStore("ignore the token");
+        await using var f = await Fixture.StartAsync(Allow, replace: d =>
+        {
+            d.CircuitBreakerStore = store;
+            d.CircuitBreakerStoreTimeout = TimeSpan.FromSeconds(2);
+        });
+
+        // Already-canceled token returns immediately without invoking the shared store or cooling it down.
+        var started = Stopwatch.StartNew();
+        var decision = await f.Client.EvaluateOtpSendAsync(new EvaluateRequest { IpAddress = TestData.Ip }, new CancellationToken(true));
+        Assert.Equal(ArgusReasons.Canceled, decision.FailOpenReason);
+        Assert.True(started.Elapsed < TimeSpan.FromMilliseconds(500), $"already-canceled call took {started.Elapsed}");
+        Assert.Equal(0, store.Calls);
+        Assert.Equal(0, f.Logs.Count(ArgusLogLevel.Warning, "breaker store failed"));
+
+        // Mid-wait cancellation unblocks immediately without waiting for the 2s store timeout or blaming the store.
+        using var midWait = new CancellationTokenSource(40);
+        started.Restart();
+        decision = await f.Client.EvaluateOtpSendAsync(new EvaluateRequest { IpAddress = TestData.Ip }, midWait.Token);
+        Assert.Equal(ArgusReasons.Canceled, decision.FailOpenReason);
+        Assert.True(started.Elapsed < TimeSpan.FromMilliseconds(500), $"mid-wait canceled call took {started.Elapsed}");
+        Assert.Equal(0, f.Logs.Count(ArgusLogLevel.Warning, "breaker store failed"));
+    }
+
+    [Fact]
+    public async Task Local_store_retains_failure_streak_and_open_state_across_shared_failover()
+    {
+        var clock = new TestClock();
+        var backing = new InMemoryCircuitBreakerStore(() => clock.Now);
+        var store = new FlakyStore(backing);
+        await using var server = await StubServer.StartAsync(Fail);
+        await using var f = Fixture.Attach(server, clock, o => o.BreakerFailureThreshold = 5, d =>
+        {
+            d.CircuitBreakerStore = store;
+            d.CircuitBreakerStoreTimeout = TestStoreTimeout;
+        });
+
+        // Four failures occur while the shared store is healthy.
+        for (var i = 0; i < 4; i++)
+        {
+            await f.ExpectAsync("http_503", reached: true);
+            await f.Client.FlushAsync();
+        }
+
+        // The shared store goes down before the 5th failure; mirrored local state keeps the streak.
+        store.Down = true;
+        await f.ExpectAsync("http_503", reached: true);
+        await f.Client.FlushAsync();
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+
+        // Open state learned from another client via the healthy shared store also survives failover.
+        var peerStore = new FlakyStore(backing);
+        await using var observer = Fixture.Attach(server, clock, o => o.BreakerFailureThreshold = 5, d =>
+        {
+            d.CircuitBreakerStore = peerStore;
+            d.CircuitBreakerStoreTimeout = TestStoreTimeout;
+        });
+        // Re-open in backing store directly so observer learns it from _shared.
+        var evalKey = StoreCircuitBreaker.KeyFor(server.Url, TestData.ApiKey, "evaluate");
+        await backing.OpenAsync(evalKey, new CircuitBreakerState(5, clock.Now + OpenDuration), OpenDuration + StoreCircuitBreaker.FailureWindow, default);
+        await observer.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+        peerStore.Down = true;
+        await observer.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+    }
+
+    [Fact]
+    public async Task Abandoned_store_operations_are_bounded()
+    {
+        var clock = new TestClock();
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hung = new GatedHangStore(gate.Task);
+        var resilient = new ResilientCircuitBreakerStore(
+            hung,
+            TimeSpan.FromMilliseconds(20),
+            () => clock.Now,
+            new SafeLogger(new LogRecorder(), new Redactor()));
+
+        // Abandon up to MaxAbandonedStoreOps operations across cooldown windows.
+        for (var i = 0; i < ResilientCircuitBreakerStore.MaxAbandonedStoreOps + 5; i++)
+        {
+            clock.Advance(ResilientCircuitBreakerStore.CoolDown + TimeSpan.FromSeconds(1));
+            await resilient.LoadAsync("k", CancellationToken.None);
+        }
+
+        Assert.Equal(ResilientCircuitBreakerStore.MaxAbandonedStoreOps, hung.Calls);
+        Assert.Equal(ResilientCircuitBreakerStore.MaxAbandonedStoreOps, resilient.AbandonedOperations);
+
+        // Additional calls while saturated short-circuit to _local immediately without hitting _shared.
+        var started = Stopwatch.StartNew();
+        for (var i = 0; i < 10; i++)
+        {
+            clock.Advance(ResilientCircuitBreakerStore.CoolDown + TimeSpan.FromSeconds(1));
+            await resilient.LoadAsync("k", CancellationToken.None);
+        }
+        Assert.True(started.Elapsed < TimeSpan.FromMilliseconds(200), $"saturated fallback took {started.Elapsed}");
+        Assert.Equal(ResilientCircuitBreakerStore.MaxAbandonedStoreOps, hung.Calls);
+
+        // Once the hung tasks finish, abandoned count drains back to zero and _shared can be tried again.
+        gate.SetResult(true);
+        var deadline = Stopwatch.StartNew();
+        while (resilient.AbandonedOperations > 0 && deadline.Elapsed < TimeSpan.FromSeconds(5))
+        {
+            await Task.Delay(10);
+        }
+        Assert.Equal(0, resilient.AbandonedOperations);
+        clock.Advance(ResilientCircuitBreakerStore.CoolDown + TimeSpan.FromSeconds(1));
+        await resilient.LoadAsync("k", CancellationToken.None);
+        Assert.Equal(ResilientCircuitBreakerStore.MaxAbandonedStoreOps + 1, hung.Calls);
+    }
+
     /// <summary>Another process counted the failure that reached the threshold, and stopped before it opened the breaker.</summary>
     [Fact]
     public async Task A_lost_open_period_is_opened_again()
@@ -946,5 +1059,42 @@ public sealed class CircuitBreakerTests
         public ValueTask<CircuitBreakerPermit> AcquireAsync(CancellationToken cancellationToken) => throw new InvalidOperationException();
 
         public ValueTask ReportAsync(CircuitBreakerPermit permit, CircuitBreakerOutcome outcome) => throw new InvalidOperationException();
+    }
+
+    /// <summary>A store whose calls ignore cancellation and block until <c>gate</c> completes.</summary>
+    private sealed class GatedHangStore : ICircuitBreakerStore
+    {
+        private readonly Task _gate;
+        private int _calls;
+
+        public GatedHangStore(Task gate) => _gate = gate;
+
+        public int Calls => Volatile.Read(ref _calls);
+
+        public async ValueTask<CircuitBreakerState> LoadAsync(string key, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _calls);
+            await _gate;
+            return default;
+        }
+
+        public async ValueTask<int> AddFailureAsync(string key, TimeSpan timeToLive, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _calls);
+            await _gate;
+            return 0;
+        }
+
+        public async ValueTask ClearFailuresAsync(string key, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _calls);
+            await _gate;
+        }
+
+        public async ValueTask OpenAsync(string key, CircuitBreakerState state, TimeSpan timeToLive, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _calls);
+            await _gate;
+        }
     }
 }

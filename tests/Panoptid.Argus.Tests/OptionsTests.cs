@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
 using Panoptid.Argus.Tests.Support;
 using Xunit;
@@ -20,7 +22,7 @@ public sealed class OptionsTests
         Assert.Equal(TimeSpan.FromMilliseconds(300), o.ConnectTimeout);
         Assert.Equal(TimeSpan.FromMilliseconds(500), o.EvaluateTimeout);
         Assert.Equal(TimeSpan.FromMilliseconds(1000), o.EventsTimeout);
-        Assert.Equal(TimeSpan.FromMilliseconds(500), o.NetIntelTimeout);
+        Assert.Equal(TimeSpan.FromMilliseconds(1000), o.NetIntelTimeout);
         Assert.Equal(5, o.BreakerFailureThreshold);
         Assert.Equal(TimeSpan.FromSeconds(15), o.BreakerOpenDuration);
         Assert.Equal(2, o.BreakerMisconfigurationThreshold);
@@ -214,6 +216,33 @@ public sealed class OptionsTests
             DefaultCountryIso = "???",
         });
         Assert.True(client.EffectiveOptions.Disabled);
+    }
+
+    [Fact]
+    public void Fail_open_reasons_match_the_canonical_cross_sdk_contract()
+    {
+        var expected = new[]
+        {
+            ("BreakerOpen", "breaker_open"),
+            ("Canceled", "canceled"),
+            ("Disabled", "disabled"),
+            ("InternalError", "internal_error"),
+            ("InvalidDecisionId", "invalid_decision_id"),
+            ("InvalidEventType", "invalid_event_type"),
+            ("InvalidIp", "invalid_ip"),
+            ("InvalidResponse", "invalid_response"),
+            ("MissingDecisionId", "missing_decision_id"),
+            ("RateLimited", "rate_limited"),
+            ("TransportError", "transport_error"),
+        };
+
+        var actual = typeof(ArgusReasons)
+            .GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)
+            .OrderBy(f => f.Name, StringComparer.Ordinal)
+            .Select(f => (f.Name, (string)f.GetRawConstantValue()!))
+            .ToArray();
+
+        Assert.Equal(expected, actual);
     }
 
     private static ArgusClientOptions Normalize(Action<ArgusClientOptions> change)

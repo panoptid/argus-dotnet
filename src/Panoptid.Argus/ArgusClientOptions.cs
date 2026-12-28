@@ -30,7 +30,7 @@ public sealed class ArgusClientOptions
     internal static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromMilliseconds(300);
     internal static readonly TimeSpan DefaultEvaluateTimeout = TimeSpan.FromMilliseconds(500);
     internal static readonly TimeSpan DefaultEventsTimeout = TimeSpan.FromMilliseconds(1000);
-    internal static readonly TimeSpan DefaultNetIntelTimeout = TimeSpan.FromMilliseconds(500);
+    internal static readonly TimeSpan DefaultNetIntelTimeout = TimeSpan.FromMilliseconds(1000);
     internal static readonly TimeSpan DefaultBreakerOpenDuration = TimeSpan.FromSeconds(15);
     internal static readonly TimeSpan DefaultBreakerMaxRetryAfter = TimeSpan.FromSeconds(30);
 
@@ -102,7 +102,7 @@ public sealed class ArgusClientOptions
     /// <summary>
     /// Limit for one <see cref="IArgusClient.GetNetIntelAsync"/>,
     /// <see cref="IArgusClient.LookupAsync"/> or <see cref="IArgusClient.HealthCheckAsync"/> call.
-    /// Default: 500 ms.
+    /// Default: 1 s.
     /// </summary>
     public TimeSpan NetIntelTimeout { get; set; } = DefaultNetIntelTimeout;
 

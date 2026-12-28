@@ -12,12 +12,14 @@ namespace Panoptid.Argus;
 /// <remarks>
 /// <list type="bullet">
 /// <item><description>
-/// Every operation ends within its deadline, even when the store blocks or ignores its token.
+/// Every operation ends within its deadline (or when the caller cancels), even when the store blocks
+/// or ignores its token. Abandoned in-flight operations are capped at
+/// <see cref="MaxAbandonedStoreOps"/> so a hung cache cannot exhaust the thread pool.
 /// </description></item>
 /// <item><description>
-/// After a failure the store is left alone for <see cref="CoolDown"/>. Meanwhile, and whenever an
-/// operation fails, the state is kept in process memory instead, so that the store and Argus failing
-/// together still open the breaker. Then a single operation tries the store again.
+/// Failures and open periods are mirrored in process memory even while the shared store is healthy,
+/// so streak continuity and open state survive a shared-cache outage. After a failure the store is
+/// left alone for <see cref="CoolDown"/>, then a single operation tries the store again.
 /// </description></item>
 /// <item><description>
 /// Open periods and failures recorded in process memory still count once the store is back.
@@ -30,6 +32,14 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
     /// <summary>How long the store is left alone after it failed.</summary>
     internal static readonly TimeSpan CoolDown = TimeSpan.FromSeconds(5);
 
+    /// <summary>
+    /// Maximum number of abandoned in-flight shared store operations allowed before calls short-circuit
+    /// straight to process memory.
+    /// </summary>
+    internal const int MaxAbandonedStoreOps = 8;
+
+    private static readonly TimeSpan MaxMirroredOpenPeriod = ArgusClientOptions.MaxBreakerOpenDuration;
+
     private readonly ICircuitBreakerStore _shared;
     private readonly InMemoryCircuitBreakerStore _local;
     private readonly TimeSpan _timeout;
@@ -40,6 +50,9 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
     /// The time, in UTC ticks, from which the store may be tried again; 0 while it works.
     /// </summary>
     private long _retryAt;
+
+    /// <summary>In-flight shared store operations abandoned after timeout or cancellation.</summary>
+    private int _abandoned;
 
     /// <summary>Keys for which process memory knows of failures that the shared store may lack.</summary>
     private readonly ConcurrentDictionary<string, byte> _diverged = new(StringComparer.Ordinal);
@@ -61,38 +74,78 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
     /// <summary>Whether the store is being left alone after a failure.</summary>
     internal bool IsCoolingDown => Interlocked.Read(ref _retryAt) != 0;
 
+    /// <summary>Current count of abandoned shared store operations still running.</summary>
+    internal int AbandonedOperations => Volatile.Read(ref _abandoned);
+
+    /// <summary>Reads the process-local mirrored state without touching the shared store.</summary>
+    internal CircuitBreakerState PeekLocal(string key) => _local.Peek(key);
+
     public async ValueTask<CircuitBreakerState> LoadAsync(string key, CancellationToken cancellationToken)
     {
-        var (answered, shared) = await TryAsync(token => _shared.LoadAsync(key, token)).ConfigureAwait(false);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return await _local.LoadAsync(key, CancellationToken.None).ConfigureAwait(false);
+        }
+        var (answered, shared) = await TryAsync(token => _shared.LoadAsync(key, token), cancellationToken).ConfigureAwait(false);
         var local = await _local.LoadAsync(key, CancellationToken.None).ConfigureAwait(false);
         if (!answered)
         {
             return local;
         }
-        // Open periods are mirrored in process memory, failures only while the store is down.
-        var failures = _diverged.ContainsKey(key) ? Math.Max(shared.Failures, local.Failures) : shared.Failures;
-        return new CircuitBreakerState(failures, Later(shared.OpenUntil, local.OpenUntil));
+        // Mirror valid shared open periods into process memory so an ensuing cache outage preserves them.
+        if (shared.OpenUntil > local.OpenUntil)
+        {
+            var remaining = shared.OpenUntil - _clock();
+            if (remaining > TimeSpan.Zero && remaining <= MaxMirroredOpenPeriod)
+            {
+                await _local.OpenAsync(
+                    key,
+                    new CircuitBreakerState(Math.Max(shared.Failures, local.Failures), shared.OpenUntil),
+                    remaining + StoreCircuitBreaker.FailureWindow,
+                    CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+        if (!_diverged.ContainsKey(key))
+        {
+            if (shared.Failures == 0 && local.Failures > 0)
+            {
+                await _local.ClearFailuresAsync(key, CancellationToken.None).ConfigureAwait(false);
+            }
+            else if (shared.Failures > local.Failures)
+            {
+                _local.RaiseFailures(key, shared.Failures, StoreCircuitBreaker.FailureWindow);
+            }
+            return new CircuitBreakerState(shared.Failures, Later(shared.OpenUntil, local.OpenUntil));
+        }
+        return new CircuitBreakerState(Math.Max(shared.Failures, local.Failures), Later(shared.OpenUntil, local.OpenUntil));
     }
 
     public async ValueTask<int> AddFailureAsync(string key, TimeSpan timeToLive, CancellationToken cancellationToken)
     {
-        var (answered, shared) = await TryAsync(token => _shared.AddFailureAsync(key, timeToLive, token)).ConfigureAwait(false);
-        if (answered && !_diverged.ContainsKey(key))
-        {
-            return shared;
-        }
-        _diverged[key] = 1;
+        // Always mirror failures in process memory so streak continuity survives a shared-cache outage.
         var local = await _local.AddFailureAsync(key, timeToLive, CancellationToken.None).ConfigureAwait(false);
-        return Math.Max(shared, local);
+        var (answered, shared) = await TryAsync(token => _shared.AddFailureAsync(key, timeToLive, token), cancellationToken).ConfigureAwait(false);
+        if (!answered)
+        {
+            _diverged[key] = 1;
+            return local;
+        }
+        if (shared > local)
+        {
+            _local.RaiseFailures(key, shared, timeToLive);
+        }
+        return _diverged.ContainsKey(key) ? Math.Max(shared, local) : shared;
     }
 
     public async ValueTask ClearFailuresAsync(string key, CancellationToken cancellationToken)
     {
-        var (answered, _) = await TryAsync(async token =>
-        {
-            await _shared.ClearFailuresAsync(key, token).ConfigureAwait(false);
-            return true;
-        }).ConfigureAwait(false);
+        var (answered, _) = await TryAsync(
+            async token =>
+            {
+                await _shared.ClearFailuresAsync(key, token).ConfigureAwait(false);
+                return true;
+            },
+            cancellationToken).ConfigureAwait(false);
         await _local.ClearFailuresAsync(key, CancellationToken.None).ConfigureAwait(false);
         if (answered)
         {
@@ -104,11 +157,13 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
     {
         // First, so that this process knows the breaker is open whatever the store does.
         await _local.OpenAsync(key, state, timeToLive, CancellationToken.None).ConfigureAwait(false);
-        var (answered, _) = await TryAsync(async token =>
-        {
-            await _shared.OpenAsync(key, state, timeToLive, token).ConfigureAwait(false);
-            return true;
-        }).ConfigureAwait(false);
+        var (answered, _) = await TryAsync(
+            async token =>
+            {
+                await _shared.OpenAsync(key, state, timeToLive, token).ConfigureAwait(false);
+                return true;
+            },
+            cancellationToken).ConfigureAwait(false);
         if (!answered)
         {
             _diverged[key] = 1;
@@ -118,50 +173,74 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
     private static DateTimeOffset Later(DateTimeOffset a, DateTimeOffset b) => a > b ? a : b;
 
     /// <summary>
-    /// Runs one operation on the shared store, unless the store is cooling down, and tells whether it
-    /// succeeded in time.
+    /// Runs one operation on the shared store, unless the caller canceled, the store is cooling down,
+    /// or <see cref="MaxAbandonedStoreOps"/> abandoned operations are already in flight.
     /// </summary>
     /// <remarks>
     /// The operation runs on a thread of its own, because a cache client may block before it returns a
-    /// task, and the wait ends at the deadline even when the operation ignores its token. The deadline
-    /// starts when the operation does: a thread pool too busy to start it within a deadline is not the
-    /// store's fault, so the caller then gives up after two deadlines without a cool-down.
+    /// task, and the wait ends at the deadline or caller cancellation even when the operation ignores
+    /// its token. The deadline starts when the operation does: a thread pool too busy to start it
+    /// within a deadline is not the store's fault, so the caller then gives up after two deadlines
+    /// without a cool-down.
     /// </remarks>
-    private async ValueTask<(bool Answered, T Value)> TryAsync<T>(Func<CancellationToken, ValueTask<T>> operation)
+    private async ValueTask<(bool Answered, T Value)> TryAsync<T>(
+        Func<CancellationToken, ValueTask<T>> operation,
+        CancellationToken cancellationToken)
     {
-        if (!MayTry())
+        if (cancellationToken.IsCancellationRequested || !MayTry())
         {
             return default;
         }
         var deadline = new CancellationTokenSource();
         var patience = new CancellationTokenSource(_timeout + _timeout);
-        var either = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, patience.Token);
+        var wait = cancellationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, patience.Token, cancellationToken)
+            : CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, patience.Token);
+        var start = cancellationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(patience.Token, cancellationToken)
+            : null;
         var pending = Task.Run(
             () =>
             {
                 deadline.CancelAfter(_timeout);
                 return operation(deadline.Token).AsTask();
             },
-            patience.Token);
-        var ended = await Deadline.WaitAsync(pending, either.Token).ConfigureAwait(false);
+            start?.Token ?? patience.Token);
+        var ended = await Deadline.WaitAsync(pending, wait.Token).ConfigureAwait(false);
         var late = deadline.IsCancellationRequested;
         if (ended)
         {
-            either.Dispose();
+            wait.Dispose();
+            start?.Dispose();
             patience.Dispose();
             deadline.Dispose();
         }
         else
         {
-            // The operation may still look at its token.
-            Deadline.Abandon(pending, either);
-            Deadline.Abandon(pending, patience);
-            Deadline.Abandon(pending, deadline);
+            // Track abandoned in-flight operations and release resources once the task settles.
+            Interlocked.Increment(ref _abandoned);
+            _ = pending.ContinueWith(
+                endedTask =>
+                {
+                    _ = endedTask.Exception;
+                    Interlocked.Decrement(ref _abandoned);
+                    wait.Dispose();
+                    start?.Dispose();
+                    patience.Dispose();
+                    deadline.Dispose();
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
         try
         {
             if (!ended || pending.IsCanceled)
             {
+                if (cancellationToken.IsCancellationRequested && !late)
+                {
+                    return default;
+                }
                 if (!late)
                 {
                     _log.Log(ArgusLogLevel.Debug, "argus: breaker store operation skipped, the thread pool is busy");
@@ -189,12 +268,17 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
     }
 
     /// <summary>
-    /// Tells whether the store may be used. When a cool-down has passed, one caller gets to try it and
-    /// starts the next cool-down at once, so that a store that is still down costs one deadline per
-    /// cool-down and not one per call.
+    /// Tells whether the store may be used. When <see cref="MaxAbandonedStoreOps"/> abandoned
+    /// operations are already in flight, calls short-circuit to process memory immediately. When a
+    /// cool-down has passed, one caller gets to try the store and starts the next cool-down at once, so
+    /// that a store that is still down costs one deadline per cool-down and not one per call.
     /// </summary>
     private bool MayTry()
     {
+        if (Volatile.Read(ref _abandoned) >= MaxAbandonedStoreOps)
+        {
+            return false;
+        }
         var retryAt = Interlocked.Read(ref _retryAt);
         if (retryAt == 0)
         {

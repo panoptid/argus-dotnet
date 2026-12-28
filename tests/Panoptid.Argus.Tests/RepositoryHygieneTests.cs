@@ -29,7 +29,7 @@ public sealed class RepositoryHygieneTests
     /// <summary>Hosts that documentation may link to, besides the names reserved by RFC 2606.</summary>
     private static readonly HashSet<string> PublicHosts = new(StringComparer.OrdinalIgnoreCase)
     {
-        "api.nuget.org", "api.panoptid.online", "github.com", "img.shields.io", "keepachangelog.com", "learn.microsoft.com", "semver.org", "www.nuget.org",
+        "api.nuget.org", "api.panoptid.online", "github.com", "img.shields.io", "keepachangelog.com", "learn.microsoft.com", "panoptid.online", "semver.org", "www.nuget.org",
     };
 
     private static readonly Regex ReservedHost = new(@"(^|\.)(example(\.com|\.net|\.org)?|test|invalid|localhost)$", RegexOptions.IgnoreCase);
@@ -86,6 +86,7 @@ public sealed class RepositoryHygieneTests
     [InlineData("2001:db8::1, ::1, fe80::1 and ::ffff:198.51.100.10")]
     [InlineData("https://api.panoptid.online/v1, http://localhost:8080 and https://argus.example.com")]
     [InlineData("user_42@example.com at 2026-12-20T12:00:00.000Z with System.Text.Json 8.0.6")]
+    [InlineData("security@panoptid.online")]
     public void The_scanner_accepts_documentation_values(string text) => Assert.Empty(Check(text));
 
     [Fact]

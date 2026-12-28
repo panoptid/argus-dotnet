@@ -26,6 +26,7 @@ internal static class CommandLine
                              command lines are visible to other users of the host
           --probe-ip <ip>    address to look up, default {DoctorOptions.DefaultProbeIp}, which is reserved for documentation
           --samples <n>      measured requests per connection mode, 3 to 100, default 20
+          --no-network       skip network, latency, API key and clock checks
           --json             print the report as JSON
           --version          print the version and exit
           --help             print this text and exit
@@ -65,6 +66,9 @@ internal static class CommandLine
                     return ExitOk;
                 case "--json":
                     json = true;
+                    continue;
+                case "--no-network":
+                    options.NoNetwork = true;
                     continue;
                 case "--base-url" or "--api-key" or "--probe-ip" or "--samples":
                     value ??= i + 1 < args.Length ? args[++i] : null;

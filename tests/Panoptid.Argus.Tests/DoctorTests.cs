@@ -146,11 +146,97 @@ public sealed class DoctorTests
         using var json = JsonDocument.Parse(output);
         var report = json.RootElement;
         Assert.Equal(0, exit);
-        Assert.True(report.GetProperty("ok").GetBoolean());
+        Assert.Equal(2, report.GetProperty("schema_version").GetInt32());
+        Assert.Equal("argus-dotnet", report.GetProperty("sdk").GetString());
         Assert.Equal(ArgusSdk.Version, report.GetProperty("version").GetString());
-        Assert.Equal(500, report.GetProperty("recommended_timeouts_ms").GetProperty("evaluate_timeout").GetInt64());
-        Assert.True(report.GetProperty("latency_ms").GetProperty("cold_total_p95").GetInt64() > 0);
+        Assert.Equal(server.Url, report.GetProperty("base_url").GetString());
+        Assert.True(report.GetProperty("ok").GetBoolean());
+
+        var topKeys = report.EnumerateObject().Select(p => p.Name).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+        Assert.Equal(
+            new[] { "base_url", "checks", "latency_ms", "ok", "recommended_timeouts_ms", "schema_version", "sdk", "version" },
+            topKeys);
+
+        var latency = report.GetProperty("latency_ms");
+        var latencyKeys = latency.EnumerateObject().Select(p => p.Name).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+        Assert.Equal(new[] { "cold_connect_p95", "cold_total_p95", "keep_alive_p95" }, latencyKeys);
+        Assert.True(latency.GetProperty("cold_total_p95").GetInt64() > 0);
+
+        var timeouts = report.GetProperty("recommended_timeouts_ms");
+        var timeoutKeys = timeouts.EnumerateObject().Select(p => p.Name).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+        Assert.Equal(new[] { "connect_timeout", "eval_timeout", "events_timeout" }, timeoutKeys);
+        Assert.Equal(300, timeouts.GetProperty("connect_timeout").GetInt64());
+        Assert.Equal(500, timeouts.GetProperty("eval_timeout").GetInt64());
+        Assert.Equal(1000, timeouts.GetProperty("events_timeout").GetInt64());
+        Assert.False(timeouts.TryGetProperty("evaluate_timeout", out _));
+
+        foreach (var check in report.GetProperty("checks").EnumerateArray())
+        {
+            var checkKeys = check.EnumerateObject().Select(p => p.Name).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+            Assert.Equal(new[] { "id", "message", "status" }, checkKeys);
+        }
         Assert.Contains(report.GetProperty("checks").EnumerateArray(), check => check.GetProperty("id").GetString() == "hmac");
+    }
+
+    [Fact]
+    public async Task No_network_json_matches_canonical_schema_v2()
+    {
+        // A non-routable documentation host proves no socket is opened when --no-network is set.
+        var (exit, output, error) = await RunAsync(
+            new() { ["ARGUS_HMAC_SECRET"] = Secret }, "--base-url", "https://argus.example.com", "--no-network", "--json");
+        Assert.Equal((0, ""), (exit, error));
+
+        using var json = JsonDocument.Parse(output);
+        var report = json.RootElement;
+        var topKeys = report.EnumerateObject().Select(p => p.Name).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+        Assert.Equal(
+            new[] { "base_url", "checks", "ok", "schema_version", "sdk", "version" },
+            topKeys);
+        Assert.Equal(2, report.GetProperty("schema_version").GetInt32());
+        Assert.Equal("argus-dotnet", report.GetProperty("sdk").GetString());
+        Assert.Equal(ArgusSdk.Version, report.GetProperty("version").GetString());
+        Assert.Equal("https://argus.example.com", report.GetProperty("base_url").GetString());
+        Assert.True(report.GetProperty("ok").GetBoolean());
+        Assert.False(report.TryGetProperty("latency_ms", out _));
+        Assert.False(report.TryGetProperty("recommended_timeouts_ms", out _));
+
+        var checks = report.GetProperty("checks").EnumerateArray().ToArray();
+        Assert.Equal(new[] { "runtime", "hmac", "hmac-secret", "config", "network" }, checks.Select(c => c.GetProperty("id").GetString()).ToArray());
+        var network = checks.Single(c => c.GetProperty("id").GetString() == "network");
+        Assert.Equal("info", network.GetProperty("status").GetString());
+        Assert.Equal("Network checks skipped (--no-network).", network.GetProperty("message").GetString());
+    }
+
+    [Fact]
+    public async Task Server_supplied_organization_is_sanitized_in_text_and_json_reports()
+    {
+        const string maliciousOrg = "\\u001b[31mEvil\\u202eOrg\\u001b[0m\\u001b]0;title\\u0007";
+        await using var server = await StubServer.StartAsync(context => context.Request.Path.Value switch
+        {
+            "/healthz" => StubServer.Reply(200, "ok\n")(context),
+            "/v1/netintel/" + TestData.Ip => StubServer.Reply(
+                200,
+                $$"""{"ip":"203.0.113.42","network":{"asn":64500,"organization":"{{maliciousOrg}}"},"degraded_signals":[]}""")(context),
+            _ => StubServer.Reply(404)(context),
+        });
+
+        var (exitText, textOut, textErr) = await RunAsync(
+            new() { ["ARGUS_API_KEY"] = TestData.ApiKey }, "--base-url", server.Url, "--samples", "3");
+        Assert.Equal((0, ""), (exitText, textErr));
+        Assert.Contains("(AS64500 EvilOrg)", textOut, StringComparison.Ordinal);
+        Assert.DoesNotContain("\x1b", textOut, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u202e", textOut, StringComparison.Ordinal);
+
+        var (exitJson, jsonOut, jsonErr) = await RunAsync(
+            new() { ["ARGUS_API_KEY"] = TestData.ApiKey }, "--base-url", server.Url, "--samples", "3", "--json");
+        Assert.Equal((0, ""), (exitJson, jsonErr));
+        using var doc = JsonDocument.Parse(jsonOut);
+        var apiKeyCheck = doc.RootElement.GetProperty("checks").EnumerateArray()
+            .Single(c => c.GetProperty("id").GetString() == "api-key");
+        var message = apiKeyCheck.GetProperty("message").GetString()!;
+        Assert.Contains("(AS64500 EvilOrg)", message, StringComparison.Ordinal);
+        Assert.DoesNotContain("\x1b", message, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u202e", message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -161,6 +247,7 @@ public sealed class DoctorTests
         var (exit, output, _) = await RunAsync(environment, "--help");
         Assert.Equal(0, exit);
         Assert.Contains("--base-url", output, StringComparison.Ordinal);
+        Assert.Contains("--no-network", output, StringComparison.Ordinal);
         foreach (var arguments in new[]
         {
             new[] { "--nope" },
