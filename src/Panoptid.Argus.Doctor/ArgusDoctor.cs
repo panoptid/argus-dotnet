@@ -50,6 +50,10 @@ internal sealed class ArgusDoctor
         catch (ArgusConfigurationException e)
         {
             report.Add("config", CheckStatus.Fail, e.Message);
+            if (_options.NoNetwork)
+            {
+                report.Add("network", CheckStatus.Info, "Network checks skipped (--no-network).");
+            }
             return report;
         }
         await using (client)

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -164,11 +165,18 @@ public sealed class ArgusEnrichment
 }
 
 /// <summary>Uses the names of the API: <c>allow</c>, <c>challenge</c> and <c>block</c>.</summary>
-internal sealed class ArgusVerdictJsonConverter : JsonConverter<ArgusVerdict>
+/// <remarks>
+/// Public only so that source-generated <see cref="JsonSerializerContext"/>s of other assemblies can
+/// use it.
+/// </remarks>
+[EditorBrowsable(EditorBrowsableState.Never)]
+public sealed class ArgusVerdictJsonConverter : JsonConverter<ArgusVerdict>
 {
+    /// <inheritdoc/>
     public override ArgusVerdict Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
         WireNames.ParseVerdict(reader.GetString()) ?? throw new JsonException("Unknown verdict.");
 
+    /// <inheritdoc/>
     public override void Write(Utf8JsonWriter writer, ArgusVerdict value, JsonSerializerOptions options) =>
         writer.WriteStringValue(WireNames.Of(value));
 }

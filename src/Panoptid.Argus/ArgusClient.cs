@@ -70,6 +70,7 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
     private readonly LogThrottle _stoppedWarnings = new(DroppedEventWarningInterval);
     private readonly LogThrottle _contextWarnings = new(DroppedEventWarningInterval);
     private readonly LogThrottle _phoneWarnings = new(DroppedEventWarningInterval);
+    private readonly CancellationTokenSource _disposing = new();
     private long _droppedEvents;
     private int _disposed;
 
@@ -95,7 +96,13 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
         var sharedStore = dependencies?.CircuitBreaker is null
             ? dependencies?.CircuitBreakerStore is { } shared
                 ? (ICircuitBreakerStore)new ResilientCircuitBreakerStore(
-                    shared, dependencies.CircuitBreakerStoreTimeout ?? StoreTimeout(normalized), _clock, _log)
+                    shared,
+                    dependencies.CircuitBreakerStoreTimeout ?? StoreTimeout(normalized),
+                    _clock,
+                    _log,
+                    normalized.BreakerOpenDuration > StoreCircuitBreaker.MaxRetryAfter
+                        ? normalized.BreakerOpenDuration
+                        : StoreCircuitBreaker.MaxRetryAfter)
                 : new InMemoryCircuitBreakerStore(_clock)
             : null;
         RouteBreaker ForRoute(string route) => new(
@@ -417,9 +424,9 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
     }
 
     /// <summary>
-    /// Refuses new background events, waits for those in flight, each of which ends within its
-    /// timeout, lets the circuit breaker record their outcomes, for up to a second, and closes the
-    /// connections.
+    /// Refuses new background events, waits for those in flight (including a single 250 ms retry on a
+    /// transient transport error), lets the circuit breaker record their outcomes, for up to a second,
+    /// and closes the connections.
     /// </summary>
     /// <remarks>
     /// A short-lived process that shares the breaker through <see cref="ICircuitBreakerStore"/> must
@@ -454,6 +461,8 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
         _background.Stop();
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
+            _disposing.Cancel();
+            _disposing.Dispose();
             _transport.Dispose();
         }
     }
@@ -467,10 +476,10 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
         try
         {
             var result = await SendEventCoreAsync(outcome, occurredAt, CancellationToken.None).ConfigureAwait(false);
-            if (result.Reason == ArgusReasons.TransportError && IsRouteClosed(EventsOperation))
+            if (result.Reason == ArgusReasons.TransportError && MayRetryEvent())
             {
-                await Task.Delay(BackgroundEventRetryDelay).ConfigureAwait(false);
-                if (IsRouteClosed(EventsOperation))
+                await WaitForRetryDelayAsync().ConfigureAwait(false);
+                if (MayRetryEvent())
                 {
                     var retried = await SendEventCoreAsync(outcome, occurredAt, CancellationToken.None).ConfigureAwait(false);
                     if (retried.Reason != ArgusReasons.BreakerOpen)
@@ -496,6 +505,24 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
             Interlocked.Increment(ref _droppedEvents);
         }
     }
+
+    private async Task WaitForRetryDelayAsync()
+    {
+        try
+        {
+            await Task.Delay(BackgroundEventRetryDelay, _disposing.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (Volatile.Read(ref _disposed) != 0)
+        {
+            // Dispose() canceled the retry pause; MayRetryEvent() returns false immediately.
+        }
+        catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
+        {
+            // Dispose() disposed _disposing concurrently with reading its token.
+        }
+    }
+
+    private bool MayRetryEvent() => Volatile.Read(ref _disposed) == 0 && IsRouteClosed(EventsOperation);
 
     private bool IsRouteClosed(string operation) =>
         _breakers[operation].Breaker is not StoreCircuitBreaker storeBreaker || storeBreaker.IsClosed();

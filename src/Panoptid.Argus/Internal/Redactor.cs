@@ -27,7 +27,7 @@ internal sealed class Redactor
     private static readonly Regex AnsiEscape = new(
         @"\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[PX^_][^\x1B]*\x1B\\|[@-Z\\-_])"
         + @"|\x9B[0-?]*[ -/]*[@-~]"
-        + @"|\x9D[^\x07\x1B\x9C]*(?:\x07|\x1B\\|\x9C)",
+        + @"|\x9D[^\x07\x1B\x9C\x9D]*(?:\x07|\x1B\\|\x9C)",
         RegexOptions.CultureInvariant);
 
     /// <summary>
@@ -158,7 +158,7 @@ internal sealed class Redactor
     public Exception? Vet(Exception exception)
     {
         var visited = new HashSet<Exception>(ReferenceComparer.Instance);
-        if (!IsSafeExceptionTree(exception, visited, 0))
+        if (!IsSafeExceptionTree(exception, visited, new HashSet<Exception>(ReferenceComparer.Instance)))
         {
             return null;
         }
@@ -174,9 +174,10 @@ internal sealed class Redactor
             : null;
     }
 
-    private bool IsSafeExceptionTree(Exception exception, HashSet<Exception> visited, int depth)
+    private bool IsSafeExceptionTree(Exception exception, HashSet<Exception> visited, HashSet<Exception> ancestors)
     {
-        if (depth > MaxExceptionDepth)
+        // Printing a cycle would overflow the stack, so it is not safe; a shared inner exception is.
+        if (ancestors.Count > MaxExceptionDepth || ancestors.Contains(exception))
         {
             return false;
         }
@@ -195,20 +196,22 @@ internal sealed class Redactor
         {
             return false;
         }
+        ancestors.Add(exception);
         if (exception is AggregateException aggregate)
         {
             foreach (var inner in aggregate.InnerExceptions)
             {
-                if (inner is not null && !IsSafeExceptionTree(inner, visited, depth + 1))
+                if (inner is not null && !IsSafeExceptionTree(inner, visited, ancestors))
                 {
                     return false;
                 }
             }
         }
-        if (exception.InnerException is { } direct && !IsSafeExceptionTree(direct, visited, depth + 1))
+        if (exception.InnerException is { } direct && !IsSafeExceptionTree(direct, visited, ancestors))
         {
             return false;
         }
+        ancestors.Remove(exception);
         return true;
     }
 

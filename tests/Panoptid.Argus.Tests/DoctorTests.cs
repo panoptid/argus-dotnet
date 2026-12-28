@@ -208,6 +208,40 @@ public sealed class DoctorTests
     }
 
     [Fact]
+    public async Task No_network_json_still_emits_skipped_network_check_when_base_url_is_invalid()
+    {
+        var (exit, output, error) = await RunAsync(
+            new() { ["ARGUS_HMAC_SECRET"] = Secret },
+            "--base-url",
+            "http://user:hunter2@example.com",
+            "--no-network",
+            "--json");
+        Assert.Equal((1, ""), (exit, error));
+        Assert.DoesNotContain("hunter2", output, StringComparison.Ordinal);
+
+        using var json = JsonDocument.Parse(output);
+        var report = json.RootElement;
+        var topKeys = report.EnumerateObject().Select(p => p.Name).OrderBy(k => k, StringComparer.Ordinal).ToArray();
+        Assert.Equal(
+            new[] { "base_url", "checks", "ok", "schema_version", "sdk", "version" },
+            topKeys);
+        Assert.Equal(2, report.GetProperty("schema_version").GetInt32());
+        Assert.Equal("argus-dotnet", report.GetProperty("sdk").GetString());
+        Assert.Equal("(invalid)", report.GetProperty("base_url").GetString());
+        Assert.False(report.GetProperty("ok").GetBoolean());
+        Assert.False(report.TryGetProperty("latency_ms", out _));
+        Assert.False(report.TryGetProperty("recommended_timeouts_ms", out _));
+
+        var checks = report.GetProperty("checks").EnumerateArray().ToArray();
+        Assert.Equal(new[] { "runtime", "hmac", "hmac-secret", "config", "network" }, checks.Select(c => c.GetProperty("id").GetString()).ToArray());
+        var config = checks.Single(c => c.GetProperty("id").GetString() == "config");
+        Assert.Equal("fail", config.GetProperty("status").GetString());
+        var network = checks.Single(c => c.GetProperty("id").GetString() == "network");
+        Assert.Equal("info", network.GetProperty("status").GetString());
+        Assert.Equal("Network checks skipped (--no-network).", network.GetProperty("message").GetString());
+    }
+
+    [Fact]
     public async Task Server_supplied_organization_is_sanitized_in_text_and_json_reports()
     {
         const string maliciousOrg = "\\u001b[31mEvil\\u202eOrg\\u001b[0m\\u001b]0;title\\u0007";

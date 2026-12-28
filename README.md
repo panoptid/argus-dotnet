@@ -494,11 +494,13 @@ time. Every service that reports to the same Argus application needs the same se
 **Logs** contain no secret, phone number, account id, device id, end-user IP address or
 response body; a phone number in an error message is masked, also when it is written with
 spaces, dashes or brackets, and ANSI escape sequences and Unicode format/Bidi override
-characters are stripped. Printing, logging or JSON-encoding `ArgusClientOptions` shows
-`***REDACTED***` in place of both secrets. `EvaluateRequest.ToString()` and
-`System.Text.Json` serialization of `EvaluateRequest` mask `IpAddress`, `PhoneNumber`,
-`AccountId`, `DeviceId`, `IdempotencyKey`, invalid `CustomChannel` values, and `Context`
-values so accidental structured logging cannot expose end-user data (deserializing
+characters are stripped. Printing, logging or encoding `ArgusClientOptions` with
+`System.Text.Json` (both reflection and source-generated `JsonSerializerContext`s / Native
+AOT) shows `***REDACTED***` in place of both secrets. `EvaluateRequest.ToString()` and
+`System.Text.Json` serialization of `EvaluateRequest` (including source-generated
+`JsonSerializerContext`s) mask `IpAddress`, `PhoneNumber`, `AccountId`, `DeviceId`,
+`IdempotencyKey`, invalid `CustomChannel` values, and `Context` values so accidental
+structured `System.Text.Json` logging cannot expose end-user data (deserializing
 `EvaluateRequest` from JSON throws `NotSupportedException` because redacted output cannot
 be round-tripped; internal wire serialization for HTTP requests is unaffected).
 `AddArgusClient` also removes the request logging of `IHttpClientFactory`, which would

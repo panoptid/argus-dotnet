@@ -128,6 +128,34 @@ public sealed class NetIntelTests
         Assert.DoesNotContain(escaped, logs, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Theory]
+    [InlineData("203.0.113.42")]
+    [InlineData("2001:db8::1")]
+    public async Task Http_error_titles_redact_the_target_ip_for_netintel_and_lookup(string ip)
+    {
+        var escaped = Uri.EscapeDataString(ip);
+        var body = $$"""{"title":"No record for {{ip.ToUpperInvariant()}} ({{escaped}})","status":500}""";
+        await using var f = await Fixture.StartAsync(StubServer.Reply(500, body));
+
+        var netIntelError = await Assert.ThrowsAsync<ArgusException>(() => f.Client.GetNetIntelAsync(ip));
+        Assert.Equal(("http_500", 500), (netIntelError.Reason, netIntelError.StatusCode));
+        Assert.DoesNotContain(ip, netIntelError.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(escaped, netIntelError.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(ip, netIntelError.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(ArgusSdk.Redacted, netIntelError.Message, StringComparison.Ordinal);
+
+        var lookupError = await Assert.ThrowsAsync<ArgusException>(() => f.Client.LookupAsync(ip));
+        Assert.Equal(("http_500", 500), (lookupError.Reason, lookupError.StatusCode));
+        Assert.DoesNotContain(ip, lookupError.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(escaped, lookupError.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(ip, lookupError.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(ArgusSdk.Redacted, lookupError.Message, StringComparison.Ordinal);
+
+        var logs = f.Logs.ToString();
+        Assert.DoesNotContain(ip, logs, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(escaped, logs, StringComparison.OrdinalIgnoreCase);
+    }
+
     [Fact]
     public async Task Cancellation_is_reported_the_usual_way()
     {

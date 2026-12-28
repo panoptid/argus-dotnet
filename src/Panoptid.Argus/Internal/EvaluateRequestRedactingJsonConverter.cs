@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -7,18 +8,25 @@ namespace Panoptid.Argus;
 
 /// <summary>
 /// Writes an <see cref="EvaluateRequest"/> with sensitive fields redacted so accidental structured
-/// JSON logging cannot expose end-user PII, IP addresses, or context values. Deserialization is
-/// refused because redacted output cannot be round-tripped.
+/// <c>System.Text.Json</c> logging cannot expose end-user PII, IP addresses, or context values.
+/// Deserialization is refused because redacted output cannot be round-tripped.
 /// </summary>
-internal sealed class EvaluateRequestRedactingJsonConverter : JsonConverter<EvaluateRequest>
+/// <remarks>
+/// Public only so that source-generated <see cref="JsonSerializerContext"/>s of other assemblies can
+/// use it.
+/// </remarks>
+[EditorBrowsable(EditorBrowsableState.Never)]
+public sealed class EvaluateRequestRedactingJsonConverter : JsonConverter<EvaluateRequest>
 {
+    /// <inheritdoc/>
     public override EvaluateRequest Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
         throw new NotSupportedException(
             "EvaluateRequest serializes with sensitive fields redacted for safe logging and cannot be deserialized from JSON.");
 
+    /// <inheritdoc/>
     public override void Write(Utf8JsonWriter writer, EvaluateRequest value, JsonSerializerOptions options)
     {
-        var ignoreNull = options.DefaultIgnoreCondition == JsonIgnoreCondition.WhenWritingNull;
+        var ignoreNull = options.DefaultIgnoreCondition is JsonIgnoreCondition.WhenWritingNull or JsonIgnoreCondition.WhenWritingDefault;
 
         writer.WriteStartObject();
         WriteMasked(writer, nameof(EvaluateRequest.IpAddress), value.IpAddress, options, ignoreNull);

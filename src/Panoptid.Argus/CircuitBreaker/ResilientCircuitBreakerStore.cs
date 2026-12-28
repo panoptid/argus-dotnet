@@ -13,8 +13,9 @@ namespace Panoptid.Argus;
 /// <list type="bullet">
 /// <item><description>
 /// Every operation ends within its deadline (or when the caller cancels), even when the store blocks
-/// or ignores its token. Abandoned in-flight operations are capped at
-/// <see cref="MaxAbandonedStoreOps"/> so a hung cache cannot exhaust the thread pool.
+/// or ignores its token. Once <see cref="MaxAbandonedStoreOps"/> abandoned operations are in flight,
+/// no new shared store operation starts until one settles (a soft cap: concurrent calls already
+/// admitted before the store hangs may still time out together before cool-down takes effect).
 /// </description></item>
 /// <item><description>
 /// Failures and open periods are mirrored in process memory even while the shared store is healthy,
@@ -33,16 +34,17 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
     internal static readonly TimeSpan CoolDown = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// Maximum number of abandoned in-flight shared store operations allowed before calls short-circuit
-    /// straight to process memory.
+    /// Soft cap on abandoned in-flight shared store operations: no new shared store operation starts
+    /// while at least this many abandoned operations are still running (calls short-circuit straight
+    /// to process memory instead). Concurrent operations already admitted before the store hangs may
+    /// temporarily exceed this threshold until they settle.
     /// </summary>
     internal const int MaxAbandonedStoreOps = 8;
-
-    private static readonly TimeSpan MaxMirroredOpenPeriod = ArgusClientOptions.MaxBreakerOpenDuration;
 
     private readonly ICircuitBreakerStore _shared;
     private readonly InMemoryCircuitBreakerStore _local;
     private readonly TimeSpan _timeout;
+    private readonly TimeSpan _longestOpenPeriod;
     private readonly Func<DateTimeOffset> _clock;
     private readonly SafeLogger _log;
 
@@ -62,11 +64,18 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
     /// <param name="timeout">The limit for each operation.</param>
     /// <param name="clock">Supplies the current time.</param>
     /// <param name="log">Receives the state of the store.</param>
-    public ResilientCircuitBreakerStore(ICircuitBreakerStore shared, TimeSpan timeout, Func<DateTimeOffset> clock, SafeLogger log)
+    /// <param name="longestOpenPeriod">Longer shared open periods are ignored, as the breaker does.</param>
+    public ResilientCircuitBreakerStore(
+        ICircuitBreakerStore shared,
+        TimeSpan timeout,
+        Func<DateTimeOffset> clock,
+        SafeLogger log,
+        TimeSpan? longestOpenPeriod = null)
     {
         _shared = shared;
         _local = new InMemoryCircuitBreakerStore(clock);
         _timeout = timeout;
+        _longestOpenPeriod = longestOpenPeriod ?? StoreCircuitBreaker.MaxRetryAfter;
         _clock = clock;
         _log = log;
     }
@@ -92,11 +101,17 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
         {
             return local;
         }
+        var now = _clock();
+        if (shared.OpenUntil - now > _longestOpenPeriod)
+        {
+            // Corrupt, or longer than this breaker honors: it must not hide or overwrite a valid local one.
+            shared = new CircuitBreakerState(shared.Failures, default);
+        }
         // Mirror valid shared open periods into process memory so an ensuing cache outage preserves them.
         if (shared.OpenUntil > local.OpenUntil)
         {
-            var remaining = shared.OpenUntil - _clock();
-            if (remaining > TimeSpan.Zero && remaining <= MaxMirroredOpenPeriod)
+            var remaining = shared.OpenUntil - now;
+            if (remaining > TimeSpan.Zero)
             {
                 await _local.OpenAsync(
                     key,

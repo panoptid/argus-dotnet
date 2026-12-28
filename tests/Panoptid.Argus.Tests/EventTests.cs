@@ -293,6 +293,28 @@ public sealed class EventTests
     }
 
     [Fact]
+    public async Task Background_event_is_not_retried_after_Dispose()
+    {
+        var attempts = 0;
+        using var http = new System.Net.Http.HttpClient(new DelegateHandler(_ =>
+        {
+            Interlocked.Increment(ref attempts);
+            throw new System.Net.Http.HttpRequestException("refused");
+        }));
+        await using var f = await Fixture.StartAsync(Accept, replace: d => d.HttpClient = http);
+        Assert.True(f.Client.TryQueueEvent(new OutcomeEvent(OutcomeType.OtpVerify, TestData.DecisionId)));
+        while (f.Logs.Count(ArgusLogLevel.Warning, "no usable answer") == 0)
+        {
+            await Task.Delay(5);
+        }
+        f.Client.Dispose();
+        await f.Client.FlushAsync();
+        Assert.Equal((1, 1L), (attempts, f.Client.DroppedEventCount));
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning));
+        Assert.Equal(0, f.Logs.Count(ArgusLogLevel.Error));
+    }
+
+    [Fact]
     public async Task Blank_decision_id_is_skipped_before_queue_and_drop_accounting()
     {
         using var release = new SemaphoreSlim(0);

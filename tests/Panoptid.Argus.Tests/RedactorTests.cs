@@ -1,4 +1,7 @@
 using System;
+using System.Diagnostics;
+using System.Linq;
+using System.Reflection;
 using Xunit;
 
 namespace Panoptid.Argus.Tests;
@@ -70,6 +73,42 @@ public sealed class RedactorTests
         Assert.Null(Redactor.Vet(new InvalidOperationException("bidi \u202espoof")));
         var connection = new System.Net.Http.HttpRequestException("Connection refused (127.0.0.1:41234)");
         Assert.Same(connection, Redactor.Vet(connection));
+    }
+
+    [Fact]
+    public void Redacting_hostile_text_takes_linear_time()
+    {
+        var watch = Stopwatch.StartNew();
+        foreach (var unit in new[] { "\u009d", "\u009b", "\x1b]", "\x1b[", "\x1bP" })
+        {
+            Redactor.Redact(string.Concat(Enumerable.Repeat(unit, 30_000)));
+        }
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"took {watch.Elapsed}");
+        Assert.Equal("safe", Redactor.Redact("\u009d0;title\u009csafe"));
+    }
+
+    [Fact]
+    public void Vet_rejects_cyclic_exception_graphs_without_stack_overflow()
+    {
+        var innerField = typeof(Exception).GetField("_innerException", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(innerField);
+
+        // Self-cycle: self -> self.
+        var self = new InvalidOperationException("self");
+        innerField!.SetValue(self, self);
+        Assert.Null(Redactor.Vet(self));
+
+        // Direct cycle: a -> b -> a.
+        var a = new InvalidOperationException("a");
+        var b = new InvalidOperationException("b", a);
+        innerField.SetValue(a, b);
+        Assert.Null(Redactor.Vet(a));
+
+        // Cycle through AggregateException.InnerExceptions: outer -> leaf -> outer.
+        var leaf = new InvalidOperationException("leaf");
+        var cyclicAggregate = new AggregateException("outer", leaf);
+        innerField.SetValue(leaf, cyclicAggregate);
+        Assert.Null(Redactor.Vet(cyclicAggregate));
     }
 
     [Fact]

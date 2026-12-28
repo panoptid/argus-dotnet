@@ -671,6 +671,51 @@ public sealed class CircuitBreakerTests
         await observer.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
     }
 
+    [Theory]
+    [InlineData(45)] // longer than this breaker honors, for example set by a process with other options
+    [InlineData(60 * 24 * 3650)] // corrupt
+    public async Task An_implausible_shared_open_period_neither_hides_nor_outlives_a_valid_one(int minutes)
+    {
+        var clock = new TestClock();
+        var log = new SafeLogger(new LogRecorder(), new Redactor());
+        var backing = new InMemoryCircuitBreakerStore(() => clock.Now);
+        var shared = new SwappableStore { Store = backing };
+        var resilient = new ResilientCircuitBreakerStore(shared, TestStoreTimeout, () => clock.Now, log);
+        var breaker = new StoreCircuitBreaker(resilient, "evaluate", "k", 2, OpenDuration, () => clock.Now, log);
+        await backing.OpenAsync("k", new CircuitBreakerState(2, clock.Now.AddMinutes(minutes)), TimeSpan.FromDays(9999), default);
+        await breaker.ReportAsync(await breaker.AcquireAsync(default), CircuitBreakerOutcome.Abandoned);
+
+        // It hides no open period of this process,
+        await breaker.ReportAsync(CircuitBreakerPermit.Allowed, CircuitBreakerOutcome.Trip(OpenDuration));
+        Assert.False((await breaker.AcquireAsync(default)).IsAllowed);
+
+        // and is forgotten with the shared entry.
+        shared.Store = new InMemoryCircuitBreakerStore(() => clock.Now);
+        clock.Advance(OpenDuration + StoreCircuitBreaker.FailureWindow + TimeSpan.FromSeconds(1));
+        await breaker.ReportAsync(await breaker.AcquireAsync(default), CircuitBreakerOutcome.Success);
+        for (var i = 0; i < 2; i++)
+        {
+            await breaker.ReportAsync(CircuitBreakerPermit.Allowed, CircuitBreakerOutcome.Failure);
+        }
+        var permit = await breaker.AcquireAsync(default);
+        Assert.False(permit.IsAllowed, $"probe: {permit.IsProbe}");
+    }
+
+    private sealed class SwappableStore : ICircuitBreakerStore
+    {
+        public InMemoryCircuitBreakerStore Store { get; set; } = null!;
+
+        public ValueTask<CircuitBreakerState> LoadAsync(string key, CancellationToken cancellationToken) => Store.LoadAsync(key, cancellationToken);
+
+        public ValueTask<int> AddFailureAsync(string key, TimeSpan timeToLive, CancellationToken cancellationToken) =>
+            Store.AddFailureAsync(key, timeToLive, cancellationToken);
+
+        public ValueTask ClearFailuresAsync(string key, CancellationToken cancellationToken) => Store.ClearFailuresAsync(key, cancellationToken);
+
+        public ValueTask OpenAsync(string key, CircuitBreakerState state, TimeSpan timeToLive, CancellationToken cancellationToken) =>
+            Store.OpenAsync(key, state, timeToLive, cancellationToken);
+    }
+
     [Fact]
     public async Task Abandoned_store_operations_are_bounded()
     {

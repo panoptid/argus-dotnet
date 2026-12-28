@@ -12,7 +12,8 @@ namespace Panoptid.Argus;
 /// <remarks>
 /// The client copies the options when it is built, so later changes have no effect. Numbers and
 /// time spans that are zero or negative take their default, then every value is clamped to its
-/// range. <see cref="ToString"/> and JSON serialization mask both secrets.
+/// range. <see cref="ToString"/> and <c>System.Text.Json</c> serialization (including
+/// source-generated <see cref="JsonSerializerContext"/>s) mask both secrets.
 /// </remarks>
 public sealed class ArgusClientOptions
 {
