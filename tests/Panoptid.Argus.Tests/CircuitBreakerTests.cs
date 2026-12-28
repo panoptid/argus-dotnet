@@ -787,6 +787,26 @@ public sealed class CircuitBreakerTests
         Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "circuit breaker opened"));
     }
 
+    [Fact]
+    public async Task Client_honors_valid_shared_open_period_longer_than_default_five_minutes_when_configured()
+    {
+        var clock = new TestClock();
+        var shared = new InMemoryCircuitBreakerStore(() => clock.Now);
+        var store = new SharedStore(shared);
+        await using var f = await Fixture.StartAsync(Allow, o => o.BreakerOpenDuration = TimeSpan.FromMinutes(30), d =>
+        {
+            d.Clock = () => clock.Now;
+            d.CircuitBreakerStore = store;
+            d.CircuitBreakerStoreTimeout = TestStoreTimeout;
+        });
+        await f.ExpectAsync(null, reached: true);
+        var key = Assert.Single(store.Keys.Keys);
+
+        var openUntil = clock.Now + TimeSpan.FromMinutes(20);
+        await shared.OpenAsync(key, new CircuitBreakerState(0, openUntil), TimeSpan.FromMinutes(25), default);
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+    }
+
     /// <summary>Calls that were in flight when the breaker opened neither extend it nor log it again.</summary>
     [Fact]
     public async Task Failures_in_flight_do_not_open_it_again()
