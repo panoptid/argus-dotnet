@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -44,7 +45,7 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
     private readonly ICircuitBreakerStore _shared;
     private readonly InMemoryCircuitBreakerStore _local;
     private readonly TimeSpan _timeout;
-    private readonly TimeSpan _longestOpenPeriod;
+    private readonly TimeSpan _maxRemoteOpenDuration;
     private readonly Func<DateTimeOffset> _clock;
     private readonly SafeLogger _log;
 
@@ -59,23 +60,34 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
     /// <summary>Keys for which process memory knows of failures that the shared store may lack.</summary>
     private readonly ConcurrentDictionary<string, byte> _diverged = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Guards <see cref="_clamped"/>, which caches the local ceiling for a corrupt far-future
+    /// <see cref="CircuitBreakerState.OpenUntil"/> read from the shared store so repeated reads of the
+    /// same entry do not slide the open window forward.
+    /// </summary>
+    private readonly object _clampGate = new();
+    private readonly Dictionary<string, ClampedOpenUntil> _clamped = new(StringComparer.Ordinal);
+
     /// <summary>Creates a wrapper.</summary>
     /// <param name="shared">The store to protect.</param>
     /// <param name="timeout">The limit for each operation.</param>
     /// <param name="clock">Supplies the current time.</param>
     /// <param name="log">Receives the state of the store.</param>
-    /// <param name="longestOpenPeriod">Longer shared open periods are ignored, as the breaker does.</param>
+    /// <param name="maxRemoteOpenDuration">
+    /// Longest shared open period accepted without clamping. Far-future values are clamped to this
+    /// ceiling once per raw timestamp so a corrupt store entry cannot disable calls indefinitely.
+    /// </param>
     public ResilientCircuitBreakerStore(
         ICircuitBreakerStore shared,
         TimeSpan timeout,
         Func<DateTimeOffset> clock,
         SafeLogger log,
-        TimeSpan? longestOpenPeriod = null)
+        TimeSpan? maxRemoteOpenDuration = null)
     {
         _shared = shared;
         _local = new InMemoryCircuitBreakerStore(clock);
         _timeout = timeout;
-        _longestOpenPeriod = longestOpenPeriod ?? StoreCircuitBreaker.MaxRetryAfter;
+        _maxRemoteOpenDuration = maxRemoteOpenDuration ?? StoreCircuitBreaker.MaxRemoteOpenDuration;
         _clock = clock;
         _log = log;
     }
@@ -102,12 +114,9 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
             return local;
         }
         var now = _clock();
-        if (shared.OpenUntil - now > _longestOpenPeriod)
-        {
-            // Corrupt, or longer than this breaker honors: it must not hide or overwrite a valid local one.
-            shared = new CircuitBreakerState(shared.Failures, default);
-        }
-        // Mirror valid shared open periods into process memory so an ensuing cache outage preserves them.
+        var sharedOpenUntil = ClampRemoteOpenUntil(key, now, shared.OpenUntil);
+        shared = new CircuitBreakerState(shared.Failures, sharedOpenUntil);
+        // Mirror valid or clamped shared open periods into process memory so an ensuing cache outage preserves them.
         if (shared.OpenUntil > local.OpenUntil)
         {
             var remaining = shared.OpenUntil - now;
@@ -124,13 +133,17 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
         {
             if (shared.Failures == 0 && local.Failures > 0)
             {
-                await _local.ClearFailuresAsync(key, CancellationToken.None).ConfigureAwait(false);
+                _local.TryClearFailuresIfClosed(key, _maxRemoteOpenDuration);
             }
             else if (shared.Failures > local.Failures)
             {
                 _local.RaiseFailures(key, shared.Failures, StoreCircuitBreaker.FailureWindow);
             }
-            return new CircuitBreakerState(shared.Failures, Later(shared.OpenUntil, local.OpenUntil));
+            var localRemaining = local.OpenUntil - now;
+            var failures = localRemaining > TimeSpan.Zero && localRemaining <= _maxRemoteOpenDuration
+                ? Math.Max(shared.Failures, local.Failures)
+                : shared.Failures;
+            return new CircuitBreakerState(failures, Later(shared.OpenUntil, local.OpenUntil));
         }
         return new CircuitBreakerState(Math.Max(shared.Failures, local.Failures), Later(shared.OpenUntil, local.OpenUntil));
     }
@@ -168,6 +181,50 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
         }
     }
 
+    /// <summary>
+    /// Atomically clears failures in process memory unless the local breaker is open, then clears the
+    /// shared store. If this process opens the breaker while the shared clear is in flight, restores
+    /// the local open state to the shared store and reports <see langword="false"/>.
+    /// </summary>
+    internal async ValueTask<bool> TryClearFailuresIfClosedAsync(string key, CancellationToken cancellationToken)
+    {
+        if (!_local.TryClearFailuresIfClosed(key, _maxRemoteOpenDuration))
+        {
+            return false;
+        }
+        var (answered, _) = await TryAsync(
+            async token =>
+            {
+                await _shared.ClearFailuresAsync(key, token).ConfigureAwait(false);
+                return true;
+            },
+            cancellationToken).ConfigureAwait(false);
+        var local = _local.Peek(key);
+        var remaining = local.OpenUntil - _clock();
+        if (remaining > TimeSpan.Zero && remaining <= _maxRemoteOpenDuration)
+        {
+            // This process opened the breaker while _shared.ClearFailuresAsync was in flight.
+            _diverged[key] = 1;
+            var (reopened, _) = await TryAsync(
+                async token =>
+                {
+                    await _shared.OpenAsync(key, local, remaining + StoreCircuitBreaker.FailureWindow, token).ConfigureAwait(false);
+                    return true;
+                },
+                cancellationToken).ConfigureAwait(false);
+            if (reopened)
+            {
+                _diverged.TryRemove(key, out _);
+            }
+            return false;
+        }
+        if (answered)
+        {
+            _diverged.TryRemove(key, out _);
+        }
+        return true;
+    }
+
     public async ValueTask OpenAsync(string key, CircuitBreakerState state, TimeSpan timeToLive, CancellationToken cancellationToken)
     {
         // First, so that this process knows the breaker is open whatever the store does.
@@ -186,6 +243,76 @@ internal sealed class ResilientCircuitBreakerStore : ICircuitBreakerStore
     }
 
     private static DateTimeOffset Later(DateTimeOffset a, DateTimeOffset b) => a > b ? a : b;
+
+    /// <summary>
+    /// Bounds a remote <see cref="CircuitBreakerState.OpenUntil"/> timestamp to
+    /// <see cref="_maxRemoteOpenDuration"/> from <paramref name="now"/>. When a corrupt far-future
+    /// timestamp is first observed, its clamped deadline is cached per key against the raw value so
+    /// repeated reads of the same entry do not slide the open window forward. Observing a different,
+    /// in-range value (including <see langword="default"/>) clears the cache entry.
+    /// </summary>
+    private DateTimeOffset ClampRemoteOpenUntil(string key, DateTimeOffset now, DateTimeOffset remoteOpenUntil)
+    {
+        var maxUntil = DateTimeOffset.MaxValue - now <= _maxRemoteOpenDuration
+            ? DateTimeOffset.MaxValue
+            : now + _maxRemoteOpenDuration;
+        var warn = false;
+        DateTimeOffset result;
+        lock (_clampGate)
+        {
+            if (_clamped.TryGetValue(key, out var cached))
+            {
+                if (remoteOpenUntil == cached.Raw)
+                {
+                    return cached.Clamped;
+                }
+                if (remoteOpenUntil <= maxUntil)
+                {
+                    _clamped.Remove(key);
+                    return remoteOpenUntil;
+                }
+                if (remoteOpenUntil <= cached.Raw)
+                {
+                    return cached.Clamped;
+                }
+            }
+            else if (remoteOpenUntil <= maxUntil)
+            {
+                return remoteOpenUntil;
+            }
+
+            if (_clamped.Count >= 1024 && !_clamped.ContainsKey(key))
+            {
+                _clamped.Clear();
+            }
+            _clamped[key] = new ClampedOpenUntil(remoteOpenUntil, maxUntil);
+            result = maxUntil;
+            warn = true;
+        }
+
+        if (warn)
+        {
+            _log.Log(
+                ArgusLogLevel.Warning,
+                "argus: shared breaker store returned a far-future open_until, clamping",
+                ("max_open_for", _maxRemoteOpenDuration),
+                ("open_until", result));
+        }
+        return result;
+    }
+
+    private readonly struct ClampedOpenUntil
+    {
+        public ClampedOpenUntil(DateTimeOffset raw, DateTimeOffset clamped)
+        {
+            Raw = raw;
+            Clamped = clamped;
+        }
+
+        public DateTimeOffset Raw { get; }
+
+        public DateTimeOffset Clamped { get; }
+    }
 
     /// <summary>
     /// Runs one operation on the shared store, unless the caller canceled, the store is cooling down,

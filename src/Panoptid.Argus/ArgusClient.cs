@@ -100,9 +100,7 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
                     dependencies.CircuitBreakerStoreTimeout ?? StoreTimeout(normalized),
                     _clock,
                     _log,
-                    normalized.BreakerOpenDuration > StoreCircuitBreaker.MaxRetryAfter
-                        ? normalized.BreakerOpenDuration
-                        : StoreCircuitBreaker.MaxRetryAfter)
+                    StoreCircuitBreaker.MaxRemoteOpenDuration)
                 : new InMemoryCircuitBreakerStore(_clock)
             : null;
         RouteBreaker ForRoute(string route) => new(
@@ -823,8 +821,11 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
     }
 
     /// <summary>
-    /// Returns an id that Argus accepts as it is, the SHA-256 of one that it does not, and a random id
-    /// for a blank one.
+    /// Returns the trimmed id as-is when Argus accepts it (at most 128 UTF-8 bytes, no control
+    /// characters or lone surrogates), generates a random <c>evt_*</c> id when blank, or replaces an
+    /// over-long or unsafe value with its unkeyed lowercase hex SHA-256 (64 characters) for wire
+    /// safety. This replacement is for transport safety only, not PII protection: callers must never
+    /// place personal data in <see cref="EvaluateRequest.EventId"/>.
     /// </summary>
     private static string EventId(string? raw)
     {
@@ -839,8 +840,12 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
     }
 
     /// <summary>
-    /// Prefixes a key and replaces anything that is not a safe header value of at most 128 bytes by its
-    /// SHA-256, so that equal input still gives equal keys.
+    /// Trims <paramref name="raw"/>, prepends <see cref="ArgusClientOptions.IdempotencyKeyPrefix"/>,
+    /// and when the combined value exceeds 128 bytes or contains non-printable-ASCII characters,
+    /// replaces it with <c>prefix + Hex.Sha256(prefix + trimmed)</c> (unkeyed lowercase hex SHA-256)
+    /// for safe HTTP header transport so equal inputs still produce equal keys. This replacement is for
+    /// header safety only, not PII protection: callers must never place personal data in
+    /// <see cref="EvaluateRequest.IdempotencyKey"/>.
     /// </summary>
     private string? IdempotencyKey(string? raw)
     {

@@ -11,8 +11,27 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - `StoreCircuitBreaker` no longer clears the failure streak or logs recovery when an
   in-flight success or half-open probe completes while the route circuit breaker is open
-  (including when another process re-opened the breaker via a shared store), preserving
-  single-probe half-open behaviour once the open period expires.
+  (including when another process re-opened the breaker via a shared store or when a local
+  HTTP 429 races with a probe success, guarded with a local open-generation counter and
+  atomic conditional failure clearing), preserving single-probe half-open behaviour once
+  the open period expires.
+- `Redactor` now runs a linear-time keep-first pass for UUIDs, versioned entity hashes
+  (`v<N>:<64-hex>`), and valid ISO 8601 dates/timestamps (validating month `01`–`12` and
+  day `01`–`31`, including nanosecond precision and parenthesized forms such as
+  `(2026-12-11.1)`) before phone-like masking so valid IDs, hashes, and timestamps are
+  not partially redacted.
+- `ResilientCircuitBreakerStore` and `StoreCircuitBreaker` now align with the other
+  official SDKs by honoring valid shared open periods up to `1 h`
+  (`BreakerOpenDuration` maximum) and clamping corrupt far-future remote `OpenUntil`
+  timestamps to `1 h` once per raw value (without sliding forward on repeated reads),
+  instead of discarding them.
+- `DistributedCacheCircuitBreakerStore` now clamps far-future `openUntil` and `expires`
+  timestamps (using `1 h` plus 1 min / 2 min skew slack without sliding forward on
+  repeated reads) and saturates failure counts at `int.MaxValue` instead of overflowing.
+- Updated `SECURITY.md` to list `2.x` as supported, corrected the other-4xx circuit
+  breaker wording in `README.md`, and clarified XML documentation for `GetNetIntelAsync`
+  per-route breaker isolation and unkeyed SHA-256 wire/header safety replacement on
+  `EventId` and `IdempotencyKey`.
 
 ### Security
 

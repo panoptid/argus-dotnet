@@ -139,7 +139,10 @@ public interface IArgusClient
     /// Returns IP intelligence from <c>GET /v1/netintel/{ip}</c>. Private addresses are answered, with
     /// <c>private_ip</c> in <see cref="NetIntel.DegradedSignals"/>.
     /// </summary>
-    /// <remarks>The call shares the circuit breaker with evaluations.</remarks>
+    /// <remarks>
+    /// The call uses its own per-route circuit breaker (<c>netintel</c>), isolated from evaluations and
+    /// outcome reports.
+    /// </remarks>
     /// <param name="ipAddress">An IPv4 or IPv6 address.</param>
     /// <param name="cancellationToken">Cancels the call.</param>
     /// <returns>What Argus knows about the address.</returns>

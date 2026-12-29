@@ -33,28 +33,6 @@ internal sealed class Redactor
         + @"|\x9D[^\x07\x1B\x9C\x9D]*(?:\x07|\x1B\\|\x9C)",
         RegexOptions.CultureInvariant);
 
-    /// <summary>
-    /// Anything that could be a phone number:
-    /// <list type="bullet">
-    /// <item><description>
-    /// <c>+</c> and at least seven digits, separated by spaces, dashes, dots or parentheses, as in
-    /// <c>+62 812-0000-0123</c>;
-    /// </description></item>
-    /// <item><description>
-    /// a run of at least eight digits, wherever it is, as in <c>%2B6281200000123</c>;
-    /// </description></item>
-    /// <item><description>
-    /// at least eight digits separated by spaces, dashes or parentheses, as in <c>(202) 555-0100</c>, but
-    /// not an ISO 8601 date; dots are left alone, for the sake of IP addresses and versions.
-    /// </description></item>
-    /// </list>
-    /// </summary>
-    private static readonly Regex PhoneLike = new(
-        @"\+[0-9](?:[ \u00A0\-\u2010-\u2015.()]{0,3}[0-9]){6,}"
-        + @"|[0-9]{8,}"
-        + @"|(?<![0-9A-Za-z\-\u2010-\u2015])(?![0-9]{4}-[0-9]{2}-[0-9]{2}(?![0-9]))\(?[0-9](?:[ \u00A0\-\u2010-\u2015()]{0,3}[0-9]){7,}",
-        RegexOptions.CultureInvariant);
-
     private readonly string[] _secrets;
     private readonly string[] _ignoreCaseTokens;
 
@@ -230,8 +208,347 @@ internal sealed class Redactor
         }
         text = Bearer.Replace(text, "Bearer " + ArgusSdk.Redacted);
         text = ArgusKey.Replace(text, ArgusSdk.Redacted);
-        return PhoneLike.Replace(text, ArgusSdk.Redacted);
+        return RedactPhoneLike(text);
     }
+
+    /// <summary>
+    /// Masks phone-like digit runs in a single linear-time pass while keeping structured tokens intact:
+    /// <list type="bullet">
+    /// <item><description>
+    /// keep-first: UUIDs (<c>8-4-4-4-12</c> hex), versioned entity hashes (<c>v&lt;N&gt;:&lt;64-hex&gt;</c>),
+    /// and valid ISO 8601 dates/timestamps (month <c>01</c>–<c>12</c>, day <c>01</c>–<c>31</c>, optional
+    /// time with up to 9 fractional digits and timezone);
+    /// </description></item>
+    /// <item><description>
+    /// mask: <c>+</c> (with optional <c>(</c>) and at least seven digits separated by spaces, dashes,
+    /// dots or parentheses; any uninterrupted run of at least eight digits; or at least eight digits
+    /// separated by spaces, dashes or parentheses (leaving dots alone for IP addresses and versions).
+    /// </description></item>
+    /// </list>
+    /// </summary>
+    internal static string RedactPhoneLike(string text)
+    {
+        StringBuilder? builder = null;
+        var lastWrite = 0;
+
+        void EmitRedacted(int start, int end)
+        {
+            builder ??= new StringBuilder(text.Length);
+            builder.Append(text, lastWrite, start - lastWrite);
+            builder.Append(ArgusSdk.Redacted);
+            lastWrite = end;
+        }
+
+        for (var i = 0; i < text.Length;)
+        {
+            var c = text[i];
+
+            // Keep-first structured tokens when starting on a non-alphanumeric boundary
+            // (including '_' so ruleset_2026-12-11.1 and decision_<uuid> stay intact).
+            if (i == 0 || !IsAsciiAlnum(text[i - 1]))
+            {
+                if (c == 'v')
+                {
+                    var end = MatchEntityHash(text, i);
+                    if (end > 0)
+                    {
+                        i = end;
+                        continue;
+                    }
+                }
+                if (IsHex(c))
+                {
+                    var end = MatchUuid(text, i);
+                    if (end > 0)
+                    {
+                        i = end;
+                        continue;
+                    }
+                }
+                if (IsAsciiDigit(c))
+                {
+                    var end = MatchIsoDateTime(text, i);
+                    if (end > 0)
+                    {
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+
+            // Branch 1: '+' (optionally followed by '(') and at least 7 digits (dots allowed).
+            if (c == '+')
+            {
+                var digitIndex = i + 1 < text.Length && text[i + 1] == '(' ? i + 2 : i + 1;
+                if (digitIndex < text.Length && IsAsciiDigit(text[digitIndex]))
+                {
+                    var wrappedKeep = digitIndex == i + 2
+                        && (MatchUuid(text, digitIndex) > 0 || MatchIsoDateTime(text, digitIndex) > 0);
+                    if (!wrappedKeep)
+                    {
+                        var (end, digits) = ScanPhoneRun(text, digitIndex + 1, allowDots: true);
+                        if (1 + digits >= 7)
+                        {
+                            EmitRedacted(i, end);
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+                i++;
+                continue;
+            }
+
+            // Branch 3 starting with '(': e.g. "(202) 555-0100".
+            if (c == '(')
+            {
+                if (i + 1 < text.Length && IsAsciiDigit(text[i + 1]))
+                {
+                    // Preserve '(' wrapping a UUID or valid ISO date/timestamp, e.g. "(2026-12-11.1)".
+                    if (MatchUuid(text, i + 1) > 0 || MatchIsoDateTime(text, i + 1) > 0)
+                    {
+                        i++;
+                        continue;
+                    }
+                    if (!HasForbiddenPhoneLeft(text, i))
+                    {
+                        var (end, digits) = ScanPhoneRun(text, i + 2, allowDots: false);
+                        if (1 + digits >= 8)
+                        {
+                            EmitRedacted(i, end);
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+                i++;
+                continue;
+            }
+
+            // Branch 2 ([0-9]{8,}) and Branch 3 (formatted >=8 digits).
+            if (IsAsciiDigit(c))
+            {
+                if (HasForbiddenPhoneLeft(text, i))
+                {
+                    var j = i + 1;
+                    while (j < text.Length && IsAsciiDigit(text[j]))
+                    {
+                        j++;
+                    }
+                    if (j - i >= 8)
+                    {
+                        EmitRedacted(i, j);
+                    }
+                    i = j;
+                    continue;
+                }
+                var (end, digits) = ScanPhoneRun(text, i + 1, allowDots: false);
+                if (1 + digits >= 8)
+                {
+                    EmitRedacted(i, end);
+                    i = end;
+                    continue;
+                }
+                // Fewer than 8 digits in this formatted run; skip contiguous leading digits
+                // (each has a digit on its left and cannot start a longer run).
+                var next = i + 1;
+                while (next < text.Length && IsAsciiDigit(text[next]))
+                {
+                    next++;
+                }
+                i = next;
+                continue;
+            }
+
+            i++;
+        }
+
+        if (builder is null)
+        {
+            return text;
+        }
+        builder.Append(text, lastWrite, text.Length - lastWrite);
+        return builder.ToString();
+    }
+
+    private static (int End, int Digits) ScanPhoneRun(string text, int pos, bool allowDots)
+    {
+        var end = pos;
+        var digits = 0;
+        while (true)
+        {
+            var next = end;
+            for (var sep = 0; sep < 3 && next < text.Length; sep++)
+            {
+                if (!IsPhoneSeparator(text[next], allowDots))
+                {
+                    break;
+                }
+                next++;
+            }
+            if (next >= text.Length || !IsAsciiDigit(text[next]))
+            {
+                return (end, digits);
+            }
+            end = next + 1;
+            digits++;
+        }
+    }
+
+    private static int MatchUuid(string text, int start)
+    {
+        const int uuidLength = 36;
+        if (start + uuidLength > text.Length)
+        {
+            return 0;
+        }
+        if (text[start + 8] != '-'
+            || text[start + 13] != '-'
+            || text[start + 18] != '-'
+            || text[start + 23] != '-')
+        {
+            return 0;
+        }
+        for (var k = 0; k < uuidLength; k++)
+        {
+            if (k is 8 or 13 or 18 or 23)
+            {
+                continue;
+            }
+            if (!IsHex(text[start + k]))
+            {
+                return 0;
+            }
+        }
+        var end = start + uuidLength;
+        return end < text.Length && IsAsciiAlnum(text[end]) ? 0 : end;
+    }
+
+    private static int MatchEntityHash(string text, int start)
+    {
+        // v[1-9][0-9]*:[0-9a-f]{64}
+        if (start + 67 > text.Length || text[start] != 'v' || text[start + 1] is < '1' or > '9')
+        {
+            return 0;
+        }
+        var colon = start + 2;
+        while (colon < text.Length && IsAsciiDigit(text[colon]))
+        {
+            colon++;
+        }
+        if (colon >= text.Length || text[colon] != ':' || colon + 1 + 64 > text.Length)
+        {
+            return 0;
+        }
+        for (var k = colon + 1; k < colon + 1 + 64; k++)
+        {
+            var c = text[k];
+            if (c is not ((>= '0' and <= '9') or (>= 'a' and <= 'f')))
+            {
+                return 0;
+            }
+        }
+        var end = colon + 1 + 64;
+        return end < text.Length && IsAsciiAlnum(text[end]) ? 0 : end;
+    }
+
+    private static int MatchIsoDateTime(string text, int start)
+    {
+        if (start + 10 > text.Length
+            || !IsAsciiDigit(text[start]) || !IsAsciiDigit(text[start + 1])
+            || !IsAsciiDigit(text[start + 2]) || !IsAsciiDigit(text[start + 3])
+            || text[start + 4] != '-'
+            || !IsTwoDigitRange(text, start + 5, 1, 12)
+            || text[start + 7] != '-'
+            || !IsTwoDigitRange(text, start + 8, 1, 31))
+        {
+            return 0;
+        }
+        var dateEnd = start + 10;
+        if (dateEnd < text.Length && IsAsciiDigit(text[dateEnd]))
+        {
+            return 0;
+        }
+        // Optional time component: [Tt ]HH:MM(:SS(.frac{1,9})?)?(Z|z|[+-]HH:?MM)?
+        if (dateEnd + 6 <= text.Length
+            && text[dateEnd] is 'T' or 't' or ' '
+            && IsTwoDigitRange(text, dateEnd + 1, 0, 23)
+            && text[dateEnd + 3] == ':'
+            && IsTwoDigitRange(text, dateEnd + 4, 0, 59))
+        {
+            var timeEnd = dateEnd + 6;
+            if (timeEnd + 3 <= text.Length
+                && text[timeEnd] == ':'
+                && IsTwoDigitRange(text, timeEnd + 1, 0, 60))
+            {
+                timeEnd += 3;
+                if (timeEnd + 2 <= text.Length && text[timeEnd] == '.' && IsAsciiDigit(text[timeEnd + 1]))
+                {
+                    var fracEnd = timeEnd + 2;
+                    while (fracEnd < text.Length && fracEnd - (timeEnd + 1) < 9 && IsAsciiDigit(text[fracEnd]))
+                    {
+                        fracEnd++;
+                    }
+                    timeEnd = fracEnd;
+                }
+            }
+            var tzEnd = timeEnd;
+            if (timeEnd < text.Length && text[timeEnd] is 'Z' or 'z')
+            {
+                tzEnd = timeEnd + 1;
+            }
+            else if (timeEnd + 5 <= text.Length
+                && text[timeEnd] is '+' or '-'
+                && IsTwoDigitRange(text, timeEnd + 1, 0, 23))
+            {
+                if (timeEnd + 6 <= text.Length
+                    && text[timeEnd + 3] == ':'
+                    && IsTwoDigitRange(text, timeEnd + 4, 0, 59))
+                {
+                    tzEnd = timeEnd + 6;
+                }
+                else if (IsTwoDigitRange(text, timeEnd + 3, 0, 59))
+                {
+                    tzEnd = timeEnd + 5;
+                }
+            }
+            if (tzEnd > timeEnd && (tzEnd == text.Length || !IsAsciiWord(text[tzEnd])))
+            {
+                return tzEnd;
+            }
+            if (timeEnd == text.Length || !IsAsciiWord(text[timeEnd]))
+            {
+                return timeEnd;
+            }
+        }
+        return dateEnd;
+    }
+
+    private static bool IsTwoDigitRange(string text, int start, int min, int max)
+    {
+        var hi = text[start];
+        var lo = text[start + 1];
+        if (!IsAsciiDigit(hi) || !IsAsciiDigit(lo))
+        {
+            return false;
+        }
+        var value = ((hi - '0') * 10) + (lo - '0');
+        return value >= min && value <= max;
+    }
+
+    private static bool HasForbiddenPhoneLeft(string text, int index) =>
+        index > 0 && text[index - 1] is (>= '0' and <= '9') or (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or '-' or (>= '\u2010' and <= '\u2015');
+
+    private static bool IsAsciiDigit(char c) => c is >= '0' and <= '9';
+
+    private static bool IsAsciiAlnum(char c) => c is (>= '0' and <= '9') or (>= 'A' and <= 'Z') or (>= 'a' and <= 'z');
+
+    private static bool IsAsciiWord(char c) => IsAsciiAlnum(c) || c == '_';
+
+    private static bool IsHex(char c) => c is (>= '0' and <= '9') or (>= 'a' and <= 'f') or (>= 'A' and <= 'F');
+
+    private static bool IsPhoneSeparator(char c, bool allowDots) =>
+        c is ' ' or '\u00A0' or '-' or '(' or ')' or (>= '\u2010' and <= '\u2015') || (allowDots && c == '.');
 
     private static string[] NormalizeTokens(string?[] tokens) =>
         // Longest first, in case one secret contains another.
