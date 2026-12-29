@@ -7,6 +7,24 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- `StoreCircuitBreaker` no longer clears the failure streak or logs recovery when an
+  in-flight success or half-open probe completes while the route circuit breaker is open
+  (including when another process re-opened the breaker via a shared store), preserving
+  single-probe half-open behaviour once the open period expires.
+
+### Security
+
+- `EvaluateAsync` now masks the request's end-user IP address (and its percent-encoded
+  form) from transport errors, HTTP error titles, logs, and `ArgusException` messages,
+  matching `GetNetIntelAsync` and `LookupAsync`.
+- `Redactor` now masks standalone `arg_*` API key tokens (`arg_[A-Za-z0-9_-]{8,}`) in
+  linear time even when they differ from the configured `ApiKey`.
+- `argus-doctor` now redacts `base_url` (including any `arg_*` path segments or secrets)
+  in text output, JSON reports, and failure messages while continuing to probe the raw
+  configured endpoint URL.
+
 ## [2.0.0] - 2026-12-29
 
 ### Added
