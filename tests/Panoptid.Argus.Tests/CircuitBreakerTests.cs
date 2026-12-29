@@ -103,6 +103,197 @@ public sealed class CircuitBreakerTests
     }
 
     [Fact]
+    public async Task In_flight_success_while_open_does_not_clear_failures()
+    {
+        await using var f = await Fixture.StartAsync(Fail, o => o.BreakerFailureThreshold = 3);
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Server.Respond(async context =>
+        {
+            arrived.TrySetResult();
+            await release.Task;
+            await Allow(context);
+        });
+        var slow = f.EvaluateAsync();
+        await arrived.Task;
+
+        f.Server.Respond(Fail);
+        for (var i = 0; i < 3; i++)
+        {
+            await f.ExpectAsync("http_503", reached: true);
+        }
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+
+        // An in-flight 200 completing while the breaker is open must not zero the failure streak.
+        release.SetResult();
+        Assert.False((await slow).FailOpen);
+
+        f.Clock.Advance(OpenDuration - TimeSpan.FromSeconds(1));
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+
+        // Once the open window expires, the breaker must be half-open: exactly one probe is sent,
+        // and its failure re-opens the breaker immediately instead of needing threshold failures.
+        var probeArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var probeRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Server.Respond(async context =>
+        {
+            probeArrived.TrySetResult();
+            await probeRelease.Task;
+            await Fail(context);
+        });
+        f.Clock.Advance(TimeSpan.FromSeconds(1));
+        var probe = f.EvaluateAsync();
+        await probeArrived.Task;
+
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+
+        probeRelease.SetResult();
+        Assert.Equal("http_503", (await probe).FailOpenReason);
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+
+        f.Server.Respond(Allow);
+        f.Clock.Advance(OpenDuration);
+        await f.ExpectAsync(null, reached: true);
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Information, "recovered"));
+    }
+
+    [Fact]
+    public async Task Half_open_probe_success_while_reopened_by_concurrent_429_does_not_clear_failures()
+    {
+        await using var f = await Fixture.StartAsync(Fail, o => o.BreakerFailureThreshold = 3);
+        var rateLimitedArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRateLimited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Server.Respond(async context =>
+        {
+            rateLimitedArrived.TrySetResult();
+            await releaseRateLimited.Task;
+            await StubServer.Reply(429, "", ("Retry-After", "30"))(context);
+        });
+        var rateLimited = f.EvaluateAsync();
+        await rateLimitedArrived.Task;
+
+        f.Server.Respond(Fail);
+        for (var i = 0; i < 3; i++)
+        {
+            await f.ExpectAsync("http_503", reached: true);
+        }
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+
+        var probeArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseProbe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Server.Respond(async context =>
+        {
+            probeArrived.TrySetResult();
+            await releaseProbe.Task;
+            await Allow(context);
+        });
+        f.Clock.Advance(OpenDuration);
+        var probe = f.EvaluateAsync();
+        await probeArrived.Task;
+
+        // While the half-open probe is in flight, a concurrent 429 re-opens the breaker for 30 s.
+        releaseRateLimited.SetResult();
+        Assert.Equal(ArgusReasons.RateLimited, (await rateLimited).FailOpenReason);
+
+        // The probe's 200 must not clear failures or log recovery while the breaker is open.
+        releaseProbe.SetResult();
+        Assert.False((await probe).FailOpen);
+        Assert.Equal(0, f.Logs.Count(ArgusLogLevel.Information, "recovered"));
+
+        f.Clock.Advance(29);
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+
+        // Once Retry-After elapses, the breaker sends a single half-open probe.
+        var nextProbeArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseNextProbe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        f.Server.Respond(async context =>
+        {
+            nextProbeArrived.TrySetResult();
+            await releaseNextProbe.Task;
+            await Allow(context);
+        });
+        f.Clock.Advance(1);
+        var nextProbe = f.EvaluateAsync();
+        await nextProbeArrived.Task;
+
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+
+        releaseNextProbe.SetResult();
+        Assert.False((await nextProbe).FailOpen);
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Information, "recovered"));
+        f.Server.Respond(Allow);
+        await f.ExpectAsync(null, reached: true);
+    }
+
+    [Fact]
+    public async Task Shared_store_probe_success_while_peer_reopened_by_429_does_not_clear_failures()
+    {
+        var clock = new TestClock();
+        var store = new SharedStore(new InMemoryCircuitBreakerStore(() => clock.Now));
+        await using var server = await StubServer.StartAsync(Fail);
+        Fixture Client() => Fixture.Attach(server, clock, o => o.BreakerFailureThreshold = 2, d =>
+        {
+            d.CircuitBreakerStore = store;
+            d.CircuitBreakerStoreTimeout = TestStoreTimeout;
+        });
+        await using var a = Client();
+        await using var b = Client();
+
+        for (var i = 0; i < 2; i++)
+        {
+            await a.ExpectAsync("http_503", reached: true);
+            await a.Client.FlushAsync();
+        }
+        await a.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+
+        var probeArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseProbe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.Respond(async context =>
+        {
+            probeArrived.TrySetResult();
+            await releaseProbe.Task;
+            await Allow(context);
+        });
+        clock.Advance(OpenDuration);
+        var probeA = a.EvaluateAsync();
+        await probeArrived.Task;
+
+        // Peer B's half-open probe gets 429 Retry-After: 30 and re-opens the shared breaker.
+        server.Respond(StubServer.Reply(429, "", ("Retry-After", "30")));
+        await b.ExpectAsync(ArgusReasons.RateLimited, reached: true);
+        await b.Client.FlushAsync();
+
+        // Client A's in-flight probe completes with 200 and must not wipe out the shared failure count.
+        releaseProbe.SetResult();
+        Assert.False((await probeA).FailOpen);
+        await a.Client.FlushAsync();
+        Assert.Equal(0, a.Logs.Count(ArgusLogLevel.Information, "recovered"));
+
+        clock.Advance(29);
+        await a.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+        await b.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+
+        var nextProbeArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseNextProbe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.Respond(async context =>
+        {
+            nextProbeArrived.TrySetResult();
+            await releaseNextProbe.Task;
+            await Allow(context);
+        });
+        clock.Advance(1);
+        var nextProbe = a.EvaluateAsync();
+        await nextProbeArrived.Task;
+
+        await a.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+
+        releaseNextProbe.SetResult();
+        Assert.False((await nextProbe).FailOpen);
+        await a.Client.FlushAsync();
+        Assert.Equal(1, a.Logs.Count(ArgusLogLevel.Information, "recovered"));
+    }
+
+    [Fact]
     public async Task A_failed_probe_opens_it_again()
     {
         await using var f = await OpenAsync();

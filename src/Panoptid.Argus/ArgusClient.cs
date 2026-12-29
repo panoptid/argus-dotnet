@@ -190,6 +190,7 @@ public sealed class ArgusClient : IArgusClient, IAsyncDisposable, IDisposable
                 Subject = eventName,
                 IdempotencyKey = IdempotencyKey(request.IdempotencyKey),
                 Body = JsonSerializer.SerializeToUtf8Bytes(EvaluateBody(eventName, ip, request), WireJson.Instance.EvaluateBody),
+                SensitiveTokens = SensitiveIpTokens(ip),
             };
             var result = await GuardedAsync(call, cancellationToken).ConfigureAwait(false);
             if (result.Failure is not null)

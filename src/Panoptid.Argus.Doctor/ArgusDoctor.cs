@@ -58,7 +58,8 @@ internal sealed class ArgusDoctor
         }
         await using (client)
         {
-            report.BaseUrl = Redactor.Sanitize(client.EffectiveOptions.BaseUrl);
+            var endpointUrl = client.EffectiveOptions.BaseUrl;
+            report.BaseUrl = _redactor.Redact(endpointUrl);
             report.Add("config", CheckStatus.Ok, "The endpoint URL is acceptable.");
             if (_options.NoNetwork)
             {
@@ -67,7 +68,7 @@ internal sealed class ArgusDoctor
             }
             if (await CheckHealthAsync(report, client, cancellationToken))
             {
-                await CheckLatencyAsync(report, client, cancellationToken);
+                await CheckLatencyAsync(report, client, endpointUrl, cancellationToken);
             }
         }
         return report;
@@ -222,9 +223,9 @@ internal sealed class ArgusDoctor
         return true;
     }
 
-    private async Task CheckLatencyAsync(DoctorReport report, ArgusClient client, CancellationToken cancellationToken)
+    private async Task CheckLatencyAsync(DoctorReport report, ArgusClient client, string endpointUrl, CancellationToken cancellationToken)
     {
-        var probe = new LatencyProbe(new Uri(report.BaseUrl + "/v1/netintel/" + _options.ProbeIp), _options.ApiKey.Trim(), _options.ConfigureHandler);
+        var probe = new LatencyProbe(new Uri(endpointUrl + "/v1/netintel/" + _options.ProbeIp), _options.ApiKey.Trim(), _options.ConfigureHandler);
         var (cold, error) = await probe.MeasureAsync(_options.Samples, cold: true, cancellationToken);
         IReadOnlyList<LatencySample> warm = Array.Empty<LatencySample>();
         if (cold.Count > 0)
@@ -247,7 +248,7 @@ internal sealed class ArgusDoctor
             answered < sent
                 ? $"{answered} of {sent} requests were answered; last error: {lastError}"
                 : $"{answered} of {sent} requests were answered over {warm[0].Protocol}.");
-        if (!IsHttps(report.BaseUrl))
+        if (!IsHttps(endpointUrl))
         {
             report.Add("tls", CheckStatus.Info, "The endpoint is a loopback address without TLS: latencies are lower than over HTTPS.");
         }
