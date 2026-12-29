@@ -294,6 +294,140 @@ public sealed class CircuitBreakerTests
     }
 
     [Fact]
+    public async Task Local_429_racing_with_probe_success_load_then_clear_does_not_zero_failures()
+    {
+        var clock = new TestClock();
+        var logs = new LogRecorder();
+        var log = new SafeLogger(logs, new Redactor());
+        var backing = new InMemoryCircuitBreakerStore(() => clock.Now);
+        var gated = new GatedLoadStore(backing);
+        var resilient = new ResilientCircuitBreakerStore(gated, TestStoreTimeout, () => clock.Now, log);
+        var breaker = new StoreCircuitBreaker(resilient, "evaluate", "k", 3, OpenDuration, () => clock.Now, log);
+
+        // Open the breaker and advance past OpenDuration so it enters half-open.
+        await breaker.ReportAsync(CircuitBreakerPermit.Allowed, CircuitBreakerOutcome.Trip(OpenDuration));
+        clock.Advance(OpenDuration);
+        var probe = await breaker.AcquireAsync(default);
+        Assert.True(probe.IsProbe);
+
+        // Pause the probe's SucceededAsync inside LoadAsync right before returning closed state.
+        gated.PauseNextLoad();
+        var probeReport = breaker.ReportAsync(probe, CircuitBreakerOutcome.Success).AsTask();
+        await gated.LoadEntered.Task;
+
+        // While the probe success is paused between LoadAsync and ClearFailuresAsync, a concurrent local 429 trips the breaker.
+        var retryAfter = TimeSpan.FromSeconds(30);
+        await breaker.ReportAsync(CircuitBreakerPermit.Allowed, CircuitBreakerOutcome.Trip(retryAfter));
+
+        // Let the probe success resume: it must detect the local open transition and skip ClearFailuresAsync.
+        gated.ReleaseLoad();
+        await probeReport;
+
+        Assert.Equal(0, gated.Clears);
+        Assert.Equal(0, logs.Count(ArgusLogLevel.Information, "recovered"));
+        var localState = resilient.PeekLocal("k");
+        Assert.Equal(3, localState.Failures);
+        Assert.Equal(clock.Now + retryAfter, localState.OpenUntil);
+        var sharedState = await backing.LoadAsync("k", default);
+        Assert.Equal(3, sharedState.Failures);
+        Assert.Equal(clock.Now + retryAfter, sharedState.OpenUntil);
+
+        // After Retry-After elapses, the breaker must still enter half-open with a single probe.
+        clock.Advance(retryAfter);
+        var nextProbe = await breaker.AcquireAsync(default);
+        Assert.True(nextProbe.IsProbe);
+        Assert.False((await breaker.AcquireAsync(default)).IsAllowed);
+        await breaker.ReportAsync(nextProbe, CircuitBreakerOutcome.Success);
+        Assert.Equal(1, logs.Count(ArgusLogLevel.Information, "recovered"));
+    }
+
+    [Fact]
+    public async Task Local_429_racing_with_shared_clear_restores_open_state_and_failures()
+    {
+        var clock = new TestClock();
+        var logs = new LogRecorder();
+        var log = new SafeLogger(logs, new Redactor());
+        var backing = new InMemoryCircuitBreakerStore(() => clock.Now);
+        var gated = new GatedClearStore(backing);
+        var resilient = new ResilientCircuitBreakerStore(gated, TestStoreTimeout, () => clock.Now, log);
+        var breaker = new StoreCircuitBreaker(resilient, "evaluate", "k", 3, OpenDuration, () => clock.Now, log);
+
+        await breaker.ReportAsync(CircuitBreakerPermit.Allowed, CircuitBreakerOutcome.Trip(OpenDuration));
+        clock.Advance(OpenDuration);
+        var probe = await breaker.AcquireAsync(default);
+        Assert.True(probe.IsProbe);
+
+        // Pause inside _shared.ClearFailuresAsync while a concurrent local 429 trips the breaker.
+        gated.PauseNextClear();
+        var probeReport = breaker.ReportAsync(probe, CircuitBreakerOutcome.Success).AsTask();
+        await gated.ClearEntered.Task;
+
+        var retryAfter = TimeSpan.FromSeconds(30);
+        await breaker.ReportAsync(CircuitBreakerPermit.Allowed, CircuitBreakerOutcome.Trip(retryAfter));
+
+        gated.ReleaseClear();
+        await probeReport;
+
+        Assert.Equal(0, logs.Count(ArgusLogLevel.Information, "recovered"));
+        var localState = resilient.PeekLocal("k");
+        Assert.Equal(3, localState.Failures);
+        Assert.Equal(clock.Now + retryAfter, localState.OpenUntil);
+        var sharedState = await backing.LoadAsync("k", default);
+        Assert.Equal(3, sharedState.Failures);
+        Assert.Equal(clock.Now + retryAfter, sharedState.OpenUntil);
+    }
+
+    [Fact]
+    public async Task Concurrent_local_429_and_probe_success_never_leaves_open_breaker_with_zero_failures()
+    {
+        var clock = new TestClock();
+        var log = new SafeLogger(new LogRecorder(), new Redactor());
+        var store = new InMemoryCircuitBreakerStore(() => clock.Now);
+        var breaker = new StoreCircuitBreaker(store, "evaluate", "k", 3, OpenDuration, () => clock.Now, log);
+
+        for (var round = 0; round < 300; round++)
+        {
+            await breaker.ReportAsync(CircuitBreakerPermit.Allowed, CircuitBreakerOutcome.Trip(OpenDuration));
+            clock.Advance(OpenDuration);
+            var probe = await breaker.AcquireAsync(default);
+            Assert.True(probe.IsProbe);
+
+            using var barrier = new Barrier(2);
+            var successTask = Task.Run(async () =>
+            {
+                barrier.SignalAndWait();
+                await breaker.ReportAsync(probe, CircuitBreakerOutcome.Success);
+            });
+            var tripTask = Task.Run(async () =>
+            {
+                barrier.SignalAndWait();
+                await breaker.ReportAsync(CircuitBreakerPermit.Allowed, CircuitBreakerOutcome.Trip(TimeSpan.FromSeconds(30)));
+            });
+            await Task.WhenAll(successTask, tripTask);
+
+            var state = store.Peek("k");
+            Assert.True(state.OpenUntil > clock.Now, $"round {round}: breaker should be open after 429");
+            Assert.Equal(3, state.Failures);
+
+            // Reset cleanly for the next round.
+            clock.Advance(TimeSpan.FromSeconds(30));
+            var cleanup = await breaker.AcquireAsync(default);
+            Assert.True(cleanup.IsProbe);
+            await breaker.ReportAsync(cleanup, CircuitBreakerOutcome.Success);
+        }
+    }
+
+    [Fact]
+    public async Task In_memory_store_saturates_failures_at_int_max_value()
+    {
+        var clock = new TestClock();
+        var store = new InMemoryCircuitBreakerStore(() => clock.Now);
+        await store.OpenAsync("k", new CircuitBreakerState(int.MaxValue, clock.Now), TimeSpan.FromMinutes(1), default);
+        Assert.Equal(int.MaxValue, await store.AddFailureAsync("k", TimeSpan.FromMinutes(1), default));
+        Assert.Equal(int.MaxValue, (await store.LoadAsync("k", default)).Failures);
+    }
+
+    [Fact]
     public async Task A_failed_probe_opens_it_again()
     {
         await using var f = await OpenAsync();
@@ -862,34 +996,130 @@ public sealed class CircuitBreakerTests
         await observer.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
     }
 
-    [Theory]
-    [InlineData(45)] // longer than this breaker honors, for example set by a process with other options
-    [InlineData(60 * 24 * 3650)] // corrupt
-    public async Task An_implausible_shared_open_period_neither_hides_nor_outlives_a_valid_one(int minutes)
+    [Fact]
+    public async Task Far_future_shared_open_period_clamps_to_one_hour_without_sliding_and_closes_cleanly()
     {
         var clock = new TestClock();
-        var log = new SafeLogger(new LogRecorder(), new Redactor());
+        var shared = new InMemoryCircuitBreakerStore(() => clock.Now);
+        await using var server = await StubServer.StartAsync(Allow);
+        await using var f = Fixture.Attach(server, clock, o => o.BreakerFailureThreshold = 3, d =>
+        {
+            d.CircuitBreakerStore = shared;
+            d.CircuitBreakerStoreTimeout = TestStoreTimeout;
+        });
+
+        var key = StoreCircuitBreaker.KeyFor(server.Url, TestData.ApiKey, "evaluate");
+        var farFuture = clock.Now.AddDays(30);
+        await shared.OpenAsync(key, new CircuitBreakerState(3, farFuture), TimeSpan.FromDays(31), default);
+
+        // First observation clamps to t+1h, opens the breaker, and logs the clamp warning once.
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "far-future open_until"));
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "circuit breaker is open"));
+
+        // Repeated reads at t+30m and t+59m59s must NOT slide the deadline forward or repeat warnings.
+        clock.Advance(TimeSpan.FromMinutes(30));
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+
+        clock.Advance(TimeSpan.FromMinutes(29) + TimeSpan.FromSeconds(59));
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "far-future open_until"));
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "circuit breaker is open"));
+
+        // At t+1h, exactly one half-open probe is allowed while concurrent calls keep failing open.
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.Respond(async context =>
+        {
+            arrived.TrySetResult();
+            await release.Task;
+            await Allow(context);
+        });
+        clock.Advance(TimeSpan.FromSeconds(1));
+        var probe = f.EvaluateAsync();
+        await arrived.Task;
+
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+
+        release.SetResult();
+        Assert.False((await probe).FailOpen);
+        await f.Client.FlushAsync();
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Information, "recovered"));
+
+        // Even while the same corrupt raw timestamp remains in the shared store across t+2h..t+24h,
+        // it must not re-open the breaker.
+        server.Respond(Allow);
+        for (var hour = 2; hour <= 24; hour++)
+        {
+            clock.Advance(TimeSpan.FromHours(1));
+            await f.ExpectAsync(null, reached: true);
+        }
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Warning, "far-future open_until"));
+    }
+
+    [Theory]
+    [InlineData(45)]
+    [InlineData(60)]
+    public async Task Legitimate_shared_open_period_up_to_one_hour_is_honored_without_clamping(int minutes)
+    {
+        var clock = new TestClock();
+        var shared = new InMemoryCircuitBreakerStore(() => clock.Now);
+        await using var server = await StubServer.StartAsync(Allow);
+        // Default BreakerOpenDuration is 15s, while a peer may legitimately configure up to 1h.
+        await using var f = Fixture.Attach(server, clock, replace: d =>
+        {
+            d.CircuitBreakerStore = shared;
+            d.CircuitBreakerStoreTimeout = TestStoreTimeout;
+        });
+
+        var key = StoreCircuitBreaker.KeyFor(server.Url, TestData.ApiKey, "evaluate");
+        var period = TimeSpan.FromMinutes(minutes);
+        await shared.OpenAsync(key, new CircuitBreakerState(5, clock.Now + period), period + StoreCircuitBreaker.FailureWindow, default);
+
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+        Assert.Equal(0, f.Logs.Count(ArgusLogLevel.Warning, "far-future open_until"));
+
+        clock.Advance(period - TimeSpan.FromSeconds(1));
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await f.ExpectAsync(null, reached: true);
+        await f.Client.FlushAsync();
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Information, "recovered"));
+    }
+
+    [Fact]
+    public async Task Replacing_corrupt_shared_entry_with_valid_open_period_resets_clamp_cache()
+    {
+        var clock = new TestClock();
+        var logs = new LogRecorder();
+        var log = new SafeLogger(logs, new Redactor());
         var backing = new InMemoryCircuitBreakerStore(() => clock.Now);
         var shared = new SwappableStore { Store = backing };
         var resilient = new ResilientCircuitBreakerStore(shared, TestStoreTimeout, () => clock.Now, log);
         var breaker = new StoreCircuitBreaker(resilient, "evaluate", "k", 2, OpenDuration, () => clock.Now, log);
-        await backing.OpenAsync("k", new CircuitBreakerState(2, clock.Now.AddMinutes(minutes)), TimeSpan.FromDays(9999), default);
-        await breaker.ReportAsync(await breaker.AcquireAsync(default), CircuitBreakerOutcome.Abandoned);
 
-        // It hides no open period of this process,
-        await breaker.ReportAsync(CircuitBreakerPermit.Allowed, CircuitBreakerOutcome.Trip(OpenDuration));
+        await backing.OpenAsync("k", new CircuitBreakerState(2, clock.Now.AddDays(30)), TimeSpan.FromDays(31), default);
         Assert.False((await breaker.AcquireAsync(default)).IsAllowed);
 
-        // and is forgotten with the shared entry.
+        // Once the 1h clamp elapses and the corrupt entry is gone, the shared store is clean (closed)
+        // and a fresh legitimate open period works normally without repeating the clamp warning.
         shared.Store = new InMemoryCircuitBreakerStore(() => clock.Now);
-        clock.Advance(OpenDuration + StoreCircuitBreaker.FailureWindow + TimeSpan.FromSeconds(1));
-        await breaker.ReportAsync(await breaker.AcquireAsync(default), CircuitBreakerOutcome.Success);
-        for (var i = 0; i < 2; i++)
-        {
-            await breaker.ReportAsync(CircuitBreakerPermit.Allowed, CircuitBreakerOutcome.Failure);
-        }
-        var permit = await breaker.AcquireAsync(default);
-        Assert.False(permit.IsAllowed, $"probe: {permit.IsProbe}");
+        clock.Advance(TimeSpan.FromHours(1));
+        var allowed = await breaker.AcquireAsync(default);
+        Assert.True(allowed.IsAllowed);
+        Assert.False(allowed.IsProbe);
+        await breaker.ReportAsync(allowed, CircuitBreakerOutcome.Success);
+
+        await shared.Store.OpenAsync("k", new CircuitBreakerState(2, clock.Now + TimeSpan.FromMinutes(10)), TimeSpan.FromMinutes(11), default);
+        Assert.False((await breaker.AcquireAsync(default)).IsAllowed);
+        Assert.Equal(1, logs.Count(ArgusLogLevel.Warning, "far-future open_until"));
+
+        clock.Advance(TimeSpan.FromMinutes(10));
+        var probe = await breaker.AcquireAsync(default);
+        Assert.True(probe.IsProbe);
+        await breaker.ReportAsync(probe, CircuitBreakerOutcome.Success);
     }
 
     private sealed class SwappableStore : ICircuitBreakerStore
@@ -1352,5 +1582,90 @@ public sealed class CircuitBreakerTests
             Interlocked.Increment(ref _calls);
             await _gate;
         }
+    }
+
+    private sealed class GatedLoadStore : ICircuitBreakerStore
+    {
+        private readonly InMemoryCircuitBreakerStore _inner;
+        private int _pauseNext;
+        private int _clears;
+        private TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public GatedLoadStore(InMemoryCircuitBreakerStore inner) => _inner = inner;
+
+        public TaskCompletionSource LoadEntered { get; private set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public int Clears => Volatile.Read(ref _clears);
+
+        public void PauseNextLoad()
+        {
+            LoadEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref _pauseNext, 1);
+        }
+
+        public void ReleaseLoad() => _release.TrySetResult();
+
+        public async ValueTask<CircuitBreakerState> LoadAsync(string key, CancellationToken cancellationToken)
+        {
+            var state = await _inner.LoadAsync(key, cancellationToken);
+            if (Interlocked.Exchange(ref _pauseNext, 0) == 1)
+            {
+                LoadEntered.TrySetResult();
+                await _release.Task;
+            }
+            return state;
+        }
+
+        public ValueTask<int> AddFailureAsync(string key, TimeSpan timeToLive, CancellationToken cancellationToken) =>
+            _inner.AddFailureAsync(key, timeToLive, cancellationToken);
+
+        public ValueTask ClearFailuresAsync(string key, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _clears);
+            return _inner.ClearFailuresAsync(key, cancellationToken);
+        }
+
+        public ValueTask OpenAsync(string key, CircuitBreakerState state, TimeSpan timeToLive, CancellationToken cancellationToken) =>
+            _inner.OpenAsync(key, state, timeToLive, cancellationToken);
+    }
+
+    private sealed class GatedClearStore : ICircuitBreakerStore
+    {
+        private readonly InMemoryCircuitBreakerStore _inner;
+        private int _pauseNext;
+        private TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public GatedClearStore(InMemoryCircuitBreakerStore inner) => _inner = inner;
+
+        public TaskCompletionSource ClearEntered { get; private set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void PauseNextClear()
+        {
+            ClearEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref _pauseNext, 1);
+        }
+
+        public void ReleaseClear() => _release.TrySetResult();
+
+        public ValueTask<CircuitBreakerState> LoadAsync(string key, CancellationToken cancellationToken) =>
+            _inner.LoadAsync(key, cancellationToken);
+
+        public ValueTask<int> AddFailureAsync(string key, TimeSpan timeToLive, CancellationToken cancellationToken) =>
+            _inner.AddFailureAsync(key, timeToLive, cancellationToken);
+
+        public async ValueTask ClearFailuresAsync(string key, CancellationToken cancellationToken)
+        {
+            if (Interlocked.Exchange(ref _pauseNext, 0) == 1)
+            {
+                ClearEntered.TrySetResult();
+                await _release.Task;
+            }
+            await _inner.ClearFailuresAsync(key, cancellationToken);
+        }
+
+        public ValueTask OpenAsync(string key, CircuitBreakerState state, TimeSpan timeToLive, CancellationToken cancellationToken) =>
+            _inner.OpenAsync(key, state, timeToLive, cancellationToken);
     }
 }

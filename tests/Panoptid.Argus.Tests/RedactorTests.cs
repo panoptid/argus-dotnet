@@ -27,6 +27,7 @@ public sealed class RedactorTests
     [InlineData("call +62 812-0000-0123 now", "call ***REDACTED*** now")]
     [InlineData("call +62.812.0000.0123 now", "call ***REDACTED*** now")]
     [InlineData("call +1 (202) 555-0100 now", "call ***REDACTED*** now")]
+    [InlineData("call +(202) 555-0100 now", "call ***REDACTED*** now")]
     [InlineData("call (202) 555-0100 now", "call ***REDACTED*** now")]
     [InlineData("call 8 (900) 000-01-23 now", "call ***REDACTED*** now")]
     [InlineData("call 0812 0000 0123 now", "call ***REDACTED*** now")]
@@ -34,6 +35,18 @@ public sealed class RedactorTests
     [InlineData("call 0812\t0000\t0123 now", "call ***REDACTED*** now")]
     [InlineData("call 0812\u20130000\u20130123 now", "call ***REDACTED*** now")]
     [InlineData("%2B6281200000123", "%2B***REDACTED***")]
+    [InlineData("id=abc123-45678901", "id=abc123-***REDACTED***")]
+    [InlineData("a(202) 555-0100", "a(***REDACTED***")]
+    [InlineData("2026-12-20 0812-0000-0123", "2026-12-20 ***REDACTED***")]
+    [InlineData("2026-12-201", "***REDACTED***")]
+    [InlineData("ruleset_2026-12-201", "ruleset_***REDACTED***")]
+    [InlineData("2026-12-20T12:00:00+12345678", "2026-12-20T12:00:00***REDACTED***")]
+    // Invalid ISO dates (bad month/day) are NOT kept and still get masked as phone-like runs.
+    [InlineData("2026-13-01", "***REDACTED***")]
+    [InlineData("2026-00-15", "***REDACTED***")]
+    [InlineData("2026-12-32", "***REDACTED***")]
+    [InlineData("1234-56-78", "***REDACTED***")]
+    [InlineData("(2026-99-99)", "***REDACTED***)")]
     // ANSI/CSI/OSC escapes, non-whitespace controls, and Unicode Format (Cf) Bidi overrides are stripped.
     [InlineData("\x1b[31merror\x1b[0m", "error")]
     [InlineData("\x1b]0;spoofed title\x07safe", "safe")]
@@ -50,11 +63,23 @@ public sealed class RedactorTests
     [InlineData("203.0.113.42 and 2001:db8::1", "203.0.113.42 and 2001:db8::1")]
     [InlineData("connect host:8080 took 1500ms", "connect host:8080 took 1500ms")]
     [InlineData("ruleset 2026-12-11.1", "ruleset 2026-12-11.1")]
+    [InlineData("ruleset_2026-12-11.1", "ruleset_2026-12-11.1")]
+    [InlineData("wrapped (2026-12-11.1)", "wrapped (2026-12-11.1)")]
     [InlineData("occurred_at 2026-12-20T12:00:00.000Z is out of range", "occurred_at 2026-12-20T12:00:00.000Z is out of range")]
+    [InlineData("ts 2026-12-20T12:00:00.123456789Z", "ts 2026-12-20T12:00:00.123456789Z")]
+    [InlineData("ts 2026-12-20T12:00:00.123456789+05:30", "ts 2026-12-20T12:00:00.123456789+05:30")]
+    [InlineData("wrapped (2026-12-20T12:00:00.123456789Z)", "wrapped (2026-12-20T12:00:00.123456789Z)")]
+    [InlineData("snapshot_2026-12-20T12:00:00Z", "snapshot_2026-12-20T12:00:00Z")]
     [InlineData("at 2026-12-20 12:00:00 UTC", "at 2026-12-20 12:00:00 UTC")]
     [InlineData("1048576 bytes in 00:00:10.5", "1048576 bytes in 00:00:10.5")]
     [InlineData("argus-dotnet/1.0.0 on .NET 10.0.1", "argus-dotnet/1.0.0 on .NET 10.0.1")]
     [InlineData("decision 019b8a14-c210-7d3e-8b1a-4f9e2c1108ab", "decision 019b8a14-c210-7d3e-8b1a-4f9e2c1108ab")]
+    [InlineData("decision 019b1234-5678-7abc-8def-012345678901", "decision 019b1234-5678-7abc-8def-012345678901")]
+    [InlineData("decision_019b1234-5678-7abc-8def-012345678901", "decision_019b1234-5678-7abc-8def-012345678901")]
+    [InlineData("numeric uuid (01912345-6789-7123-8456-123456789012)", "numeric uuid (01912345-6789-7123-8456-123456789012)")]
+    [InlineData("upper 019B1234-5678-7ABC-8DEF-012345678901", "upper 019B1234-5678-7ABC-8DEF-012345678901")]
+    [InlineData("hash v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "hash v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")]
+    [InlineData("hash_v12:0123456789012345678901234567890123456789012345678901234567890123_ok", "hash_v12:0123456789012345678901234567890123456789012345678901234567890123_ok")]
     [InlineData("region arg_ba and short arg_1234567 and ARG_BASE_URL", "region arg_ba and short arg_1234567 and ARG_BASE_URL")]
     [InlineData("UTC+05:30", "UTC+05:30")]
     public void Secrets_tokens_and_long_numbers_are_masked(string text, string expected) =>
@@ -85,6 +110,10 @@ public sealed class RedactorTests
         Assert.Null(Redactor.Vet(new InvalidOperationException("bidi \u202espoof")));
         var connection = new System.Net.Http.HttpRequestException("Connection refused (127.0.0.1:41234)");
         Assert.Same(connection, Redactor.Vet(connection));
+        var structured = new InvalidOperationException(
+            "decision 019b1234-5678-7abc-8def-012345678901 ruleset (2026-12-11.1) at 2026-12-20T12:00:00.123456789Z "
+            + "hash v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+        Assert.Same(structured, Redactor.Vet(structured));
     }
 
     [Fact]
@@ -95,8 +124,81 @@ public sealed class RedactorTests
         {
             Redactor.Redact(string.Concat(Enumerable.Repeat(unit, 30_000)));
         }
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"took {watch.Elapsed}");
+        foreach (var unit in new[]
+        {
+            "-1 ",
+            "1 -",
+            "1-",
+            "1 ",
+            "(2026-12-11 ",
+            "(01912345-6789-7123-8456-123456789012) ",
+            "v1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde ",
+        })
+        {
+            var payload = "a" + string.Concat(Enumerable.Repeat(unit, 24_576 / unit.Length));
+            Redactor.RedactPhoneLike(payload);
+            Redactor.Redact(payload);
+        }
+        Redactor.RedactPhoneLike("v" + new string('1', 50_000));
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"took {watch.Elapsed}");
         Assert.Equal("safe", Redactor.Redact("\u009d0;title\u009csafe"));
+    }
+
+    [Fact]
+    public void Randomized_uuids_and_hashes_have_zero_false_redactions_while_real_phones_are_always_masked()
+    {
+        const string hex = "0123456789abcdef";
+        var rng = new Random(20261229);
+        var buffer = new char[64];
+
+        string RandomHex(int length)
+        {
+            for (var i = 0; i < length; i++)
+            {
+                buffer[i] = hex[rng.Next(16)];
+            }
+            return new string(buffer, 0, length);
+        }
+
+        var watch = Stopwatch.StartNew();
+
+        // 5,000 random UUIDv7s (previously ~5.8% were partially redacted).
+        for (var i = 0; i < 5_000; i++)
+        {
+            var uuid = $"019{RandomHex(5)}-{RandomHex(4)}-7{RandomHex(3)}-{hex[8 + rng.Next(4)]}{RandomHex(3)}-{RandomHex(12)}";
+            var line = $"decision={uuid} ok";
+            Assert.Equal(line, Redactor.Redact(line));
+            var wrapped = $"({uuid})";
+            Assert.Equal(wrapped, Redactor.Redact(wrapped));
+        }
+
+        // 5,000 random v1:<64-hex> entity hashes (previously ~42.5% were partially redacted).
+        for (var i = 0; i < 5_000; i++)
+        {
+            var hash = $"v{1 + rng.Next(9)}:{RandomHex(64)}";
+            var line = $"entity={hash} ok";
+            Assert.Equal(line, Redactor.Redact(line));
+        }
+
+        // 1,000 random real phone numbers across E.164, dashed, spaced, parenthesized, and bare digit formats.
+        for (var i = 0; i < 1_000; i++)
+        {
+            var a = rng.Next(100, 1000);
+            var b = rng.Next(100, 1000);
+            var c = rng.Next(1000, 10000);
+            var formatted = (i % 5) switch
+            {
+                0 => $"+{1 + rng.Next(99)}{a}{b}{c}",
+                1 => $"+{1 + rng.Next(99)} ({a}) {b}-{c}",
+                2 => $"({a}) {b}-{c}",
+                3 => $"{a} {b} {c}",
+                _ => $"0{a}{b}{c}",
+            };
+            var redacted = Redactor.Redact($"dial {formatted} now");
+            Assert.Equal("dial ***REDACTED*** now", redacted);
+        }
+
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"property test took {watch.Elapsed}");
     }
 
     [Fact]

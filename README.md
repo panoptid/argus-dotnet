@@ -392,7 +392,7 @@ if (decision.FailOpenReason == ArgusReasons.BreakerOpen)
 | `invalid_response` | Not an Argus response | warning | counts as a failure |
 | `rate_limited` | 429 | warning | opens for `Retry-After`, 1 s to `BreakerMaxRetryAfter` (default 30 s) |
 | `http_401`, `http_403`, `http_404` | Wrong API key or `BaseUrl` | **error** | opens after `BreakerMisconfigurationThreshold` consecutive hits (default 2) |
-| `http_422` and other 4xx | Request rejected, e.g. the clock is off | error | no effect |
+| `http_422` and other 4xx | Request rejected, e.g. the clock is off | error | resets failure streak and closes a half-open probe (endpoint is reachable; ignored while open) |
 | `breaker_open` | Skipped while the breaker is open | warning, once per period | |
 | `canceled` | Your token was canceled first | debug | no effect |
 | `invalid_ip`, `invalid_event_type` | Nothing was sent | warning | no effect |

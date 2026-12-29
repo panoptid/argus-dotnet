@@ -195,13 +195,17 @@ public sealed class EvaluateRequest
     public ArgusAttestation? Attestation { get; set; }
 
     /// <summary>
-    /// Your correlation id, sent as it is: do not put personal data in it. Generated when empty.
+    /// Your correlation id, sent as it is when valid (at most 128 UTF-8 bytes, no control characters or
+    /// lone surrogates); over-long or unsafe values are deterministically replaced with their unkeyed
+    /// SHA-256 for wire safety only (never put personal data in it). Generated when empty.
     /// </summary>
     public string? EventId { get; set; }
 
     /// <summary>
-    /// Makes a retry within 60 seconds return the same decision. It is sent as it is: do not put
-    /// personal data in it.
+    /// Makes a retry within 60 seconds return the same decision. Sent as it is (with
+    /// <see cref="ArgusClientOptions.IdempotencyKeyPrefix"/> prepended) when it is printable ASCII of at
+    /// most 128 bytes; over-long or unsafe values are deterministically replaced with
+    /// <c>prefix + SHA-256</c> for header safety only (never put personal data in it).
     /// </summary>
     public string? IdempotencyKey { get; set; }
 

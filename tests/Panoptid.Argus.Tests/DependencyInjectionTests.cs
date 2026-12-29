@@ -356,6 +356,93 @@ public sealed class DependencyInjectionTests
     }
 
     [Fact]
+    public async Task The_distributed_store_clamps_far_future_timestamps_without_sliding_and_saturates_failures()
+    {
+        var clock = new TestClock();
+        var cache = new RecordingDistributedCache();
+        var store = new DistributedCacheCircuitBreakerStore(cache, () => clock.Now);
+
+        // 1. Legitimate peer openUntil / expires within skew slack (1h + 1m / 1h + 2m) are preserved verbatim.
+        var skewOpen = clock.Now + TimeSpan.FromMinutes(60) + TimeSpan.FromSeconds(30);
+        var skewExpires = clock.Now + TimeSpan.FromMinutes(61) + TimeSpan.FromSeconds(30);
+        await cache.SetStringAsync("skew", $"5|{skewOpen.ToUnixTimeMilliseconds()}|{skewExpires.ToUnixTimeMilliseconds()}");
+        var skewLoaded = await store.LoadAsync("skew", default);
+        Assert.Equal(5, skewLoaded.Failures);
+        Assert.Equal(skewOpen, skewLoaded.OpenUntil);
+
+        // 2. Corrupt far-future openUntil & expires (+10 years) are clamped on read to MaxOpenDuration / MaxEntryLifetime
+        //    and do NOT slide forward on subsequent reads as time advances.
+        var t0 = clock.Now;
+        var farFuture = t0.AddYears(10).ToUnixTimeMilliseconds();
+        await cache.SetStringAsync("corrupt", $"5|{farFuture}|{farFuture}");
+
+        var first = await store.LoadAsync("corrupt", default);
+        var expectedOpen = t0 + DistributedCacheCircuitBreakerStore.MaxOpenDuration;
+        Assert.Equal(5, first.Failures);
+        Assert.Equal(expectedOpen, first.OpenUntil);
+
+        clock.Advance(TimeSpan.FromMinutes(30));
+        var second = await store.LoadAsync("corrupt", default);
+        Assert.Equal(expectedOpen, second.OpenUntil);
+
+        // After MaxOpenDuration (1h01m), openUntil is in the past; after MaxEntryLifetime (1h02m), entry expires to default.
+        clock.Advance(TimeSpan.FromMinutes(31));
+        var atOpenEnd = await store.LoadAsync("corrupt", default);
+        Assert.Equal(5, atOpenEnd.Failures);
+        Assert.Equal(expectedOpen, atOpenEnd.OpenUntil);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(default, await store.LoadAsync("corrupt", default));
+
+        // 3. OpenAsync / AddFailureAsync with absurd timestamps or TTLs clamp persisted values and cache TTL.
+        var writeStart = clock.Now;
+        await store.OpenAsync("huge", new CircuitBreakerState(5, DateTimeOffset.MaxValue), TimeSpan.MaxValue, default);
+        Assert.NotNull(cache.LastOptions);
+        Assert.Equal(DistributedCacheCircuitBreakerStore.MaxEntryLifetime, cache.LastOptions!.AbsoluteExpirationRelativeToNow);
+        var hugeLoaded = await store.LoadAsync("huge", default);
+        Assert.Equal(5, hugeLoaded.Failures);
+        Assert.Equal(writeStart + DistributedCacheCircuitBreakerStore.MaxOpenDuration, hugeLoaded.OpenUntil);
+
+        // 4. int.MaxValue failure count saturates instead of overflowing to a negative integer.
+        var validExpires = (clock.Now + TimeSpan.FromMinutes(5)).ToUnixTimeMilliseconds();
+        await cache.SetStringAsync("max", $"{int.MaxValue}|0|{validExpires}");
+        Assert.Equal(int.MaxValue, await store.AddFailureAsync("max", TimeSpan.FromMinutes(1), default));
+        Assert.Equal(int.MaxValue, (await store.LoadAsync("max", default)).Failures);
+    }
+
+    [Fact]
+    public async Task Distributed_store_corrupt_far_future_entry_clamps_to_one_hour_end_to_end()
+    {
+        var clock = new TestClock();
+        var cache = new MemoryDistributedCache(Options.Create(new MemoryDistributedCacheOptions()));
+        var distributed = new DistributedCacheCircuitBreakerStore(cache, () => clock.Now);
+        await using var server = await StubServer.StartAsync(StubServer.Reply(200, TestData.AllowBody));
+        await using var f = Fixture.Attach(server, clock, o => o.BreakerFailureThreshold = 3, d =>
+        {
+            d.CircuitBreakerStore = distributed;
+            d.CircuitBreakerStoreTimeout = TimeSpan.FromSeconds(5);
+        });
+
+        var key = StoreCircuitBreaker.KeyFor(server.Url, TestData.ApiKey, "evaluate");
+        var farFuture = clock.Now.AddYears(10).ToUnixTimeMilliseconds();
+        await cache.SetStringAsync(key, $"3|{farFuture}|{farFuture}");
+
+        // First observation clamps to 1h (matching Go/TS) and does not slide forward at t+30m or t+59m.
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+        clock.Advance(TimeSpan.FromMinutes(30));
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+        clock.Advance(TimeSpan.FromMinutes(29) + TimeSpan.FromSeconds(59));
+        await f.ExpectAsync(ArgusReasons.BreakerOpen, reached: false);
+
+        // At t+1h, half-open probe succeeds and closes cleanly.
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await f.ExpectAsync(null, reached: true);
+        await f.Client.FlushAsync();
+        Assert.Equal(1, f.Logs.Count(ArgusLogLevel.Information, "recovered"));
+        await f.ExpectAsync(null, reached: true);
+    }
+
+    [Fact]
     public void Arguments_are_checked()
     {
         Assert.Throws<ArgumentNullException>(() => ((IServiceCollection)null!).AddArgusClient());
@@ -454,6 +541,43 @@ public sealed class DependencyInjectionTests
                     _owner._records.Add(new Entry(_category, logLevel, formatter(state, exception) + exception, properties));
                 }
             }
+        }
+    }
+
+    private sealed class RecordingDistributedCache : IDistributedCache
+    {
+        private readonly Dictionary<string, byte[]> _entries = new(StringComparer.Ordinal);
+
+        public DistributedCacheEntryOptions? LastOptions { get; private set; }
+
+        public byte[]? Get(string key) => _entries.TryGetValue(key, out var value) ? value : null;
+
+        public Task<byte[]?> GetAsync(string key, CancellationToken token = default) => Task.FromResult(Get(key));
+
+        public void Refresh(string key)
+        {
+        }
+
+        public Task RefreshAsync(string key, CancellationToken token = default) => Task.CompletedTask;
+
+        public void Remove(string key) => _entries.Remove(key);
+
+        public Task RemoveAsync(string key, CancellationToken token = default)
+        {
+            Remove(key);
+            return Task.CompletedTask;
+        }
+
+        public void Set(string key, byte[] value, DistributedCacheEntryOptions options)
+        {
+            _entries[key] = value;
+            LastOptions = options;
+        }
+
+        public Task SetAsync(string key, byte[] value, DistributedCacheEntryOptions options, CancellationToken token = default)
+        {
+            Set(key, value, options);
+            return Task.CompletedTask;
         }
     }
 }

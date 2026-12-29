@@ -4,6 +4,7 @@
 
 | Version | Supported |
 |---|---|
+| 2.x | yes |
 | 1.x | yes |
 
 Security fixes are released as patch versions of the latest minor release.

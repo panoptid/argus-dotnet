@@ -93,6 +93,21 @@ public sealed class RepositoryHygieneTests
     public void The_changelog_describes_this_version() =>
         Assert.Contains($"## [{ArgusSdk.Version}]", File.ReadAllText(Path.Combine(Root, "CHANGELOG.md")), StringComparison.Ordinal);
 
+    [Fact]
+    public void Security_policy_lists_current_major_version_as_supported()
+    {
+        var buildProps = File.ReadAllText(Path.Combine(Root, "Directory.Build.props"));
+        var versionMatch = Regex.Match(buildProps, @"<VersionPrefix>(\d+)\.\d+\.\d+[^<]*</VersionPrefix>");
+        Assert.True(versionMatch.Success, "Directory.Build.props must define a semantic <VersionPrefix>.");
+        var major = versionMatch.Groups[1].Value;
+        Assert.StartsWith(major + ".", ArgusSdk.Version, StringComparison.Ordinal);
+
+        var security = File.ReadAllText(Path.Combine(Root, "SECURITY.md"));
+        Assert.Matches(
+            new Regex($@"^\|\s*{Regex.Escape(major)}\.x\s*\|\s*yes\s*\|\s*\r?$", RegexOptions.Multiline | RegexOptions.IgnoreCase),
+            security);
+    }
+
     private static IEnumerable<string> Check(string text)
     {
         foreach (var (what, pattern) in Forbidden)

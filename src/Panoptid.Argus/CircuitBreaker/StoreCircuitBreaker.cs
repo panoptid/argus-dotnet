@@ -23,10 +23,10 @@ namespace Panoptid.Argus;
 internal sealed class StoreCircuitBreaker : ICircuitBreaker
 {
     /// <summary>
-    /// The longest time a 429 response may switch protection off, matching the upper bound of
-    /// <see cref="ArgusClientOptions.BreakerMaxRetryAfter"/>.
+    /// The longest remote open period accepted without clamping, matching the upper bound of
+    /// <see cref="ArgusClientOptions.BreakerOpenDuration"/>.
     /// </summary>
-    internal static readonly TimeSpan MaxRetryAfter = ArgusClientOptions.MaxBreakerMaxRetryAfter;
+    internal static readonly TimeSpan MaxRemoteOpenDuration = ArgusClientOptions.MaxBreakerOpenDuration;
 
     /// <summary>How long after the last failure the count is remembered.</summary>
     internal static readonly TimeSpan FailureWindow = TimeSpan.FromMinutes(1);
@@ -61,6 +61,12 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
     /// </summary>
     private long _announced;
 
+    /// <summary>
+    /// Monotonically incremented whenever this process begins opening the breaker, guarding
+    /// <see cref="SucceededAsync"/> against clearing failures across a concurrent local trip.
+    /// </summary>
+    private long _openGeneration;
+
     /// <summary>Creates a breaker for one route.</summary>
     /// <param name="store">
     /// Process memory, or a shared store wrapped in a <see cref="ResilientCircuitBreakerStore"/>: the
@@ -86,7 +92,7 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
         _key = key;
         _threshold = threshold;
         _openFor = openFor;
-        _longestOpenPeriod = openFor > MaxRetryAfter ? openFor : MaxRetryAfter;
+        _longestOpenPeriod = openFor > MaxRemoteOpenDuration ? openFor : MaxRemoteOpenDuration;
         _clock = clock;
         _log = log;
     }
@@ -123,14 +129,16 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
     /// </summary>
     internal bool IsClosed()
     {
-        var state = _store switch
-        {
-            InMemoryCircuitBreakerStore memory => memory.Peek(_key),
-            ResilientCircuitBreakerStore resilient => resilient.PeekLocal(_key),
-            _ => default,
-        };
+        var state = PeekLocal();
         return state.Failures < _threshold && !IsOpen(state);
     }
+
+    private CircuitBreakerState PeekLocal() => _store switch
+    {
+        InMemoryCircuitBreakerStore memory => memory.Peek(_key),
+        ResilientCircuitBreakerStore resilient => resilient.PeekLocal(_key),
+        _ => default,
+    };
 
     public async ValueTask ReportAsync(CircuitBreakerPermit permit, CircuitBreakerOutcome outcome)
     {
@@ -166,18 +174,50 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
         {
             return;
         }
+        var generation = Interlocked.Read(ref _openGeneration);
+        if (IsOpen(PeekLocal()))
+        {
+            Volatile.Write(ref _dirty, 1);
+            return;
+        }
         if (IsOpen(await _store.LoadAsync(_key, CancellationToken.None).ConfigureAwait(false)))
+        {
+            Volatile.Write(ref _dirty, 1);
+            return;
+        }
+        var wasDirty = Interlocked.Exchange(ref _dirty, 0) == 1;
+        if (!wasDirty && !isProbe)
         {
             return;
         }
-        if (Interlocked.Exchange(ref _dirty, 0) == 1 || isProbe)
+        if (Interlocked.Read(ref _openGeneration) != generation)
         {
-            await _store.ClearFailuresAsync(_key, CancellationToken.None).ConfigureAwait(false);
+            Volatile.Write(ref _dirty, 1);
+            return;
+        }
+        var cleared = await TryClearFailuresIfClosedAsync().ConfigureAwait(false);
+        if (!cleared || Interlocked.Read(ref _openGeneration) != generation)
+        {
+            Volatile.Write(ref _dirty, 1);
+            return;
         }
         if (isProbe)
         {
             _log.Log(ArgusLogLevel.Information, "argus: circuit breaker closed, the endpoint has recovered", ("op", _route));
         }
+    }
+
+    private ValueTask<bool> TryClearFailuresIfClosedAsync() => _store switch
+    {
+        InMemoryCircuitBreakerStore memory => new ValueTask<bool>(memory.TryClearFailuresIfClosed(_key, _longestOpenPeriod)),
+        ResilientCircuitBreakerStore resilient => resilient.TryClearFailuresIfClosedAsync(_key, CancellationToken.None),
+        _ => ClearCustomStoreAsync(),
+    };
+
+    private async ValueTask<bool> ClearCustomStoreAsync()
+    {
+        await _store.ClearFailuresAsync(_key, CancellationToken.None).ConfigureAwait(false);
+        return true;
     }
 
     private async ValueTask FailedAsync(bool isProbe)
@@ -210,6 +250,7 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
     /// <summary>Opens the breaker, whatever the number of failures.</summary>
     private async ValueTask OpenAsync(TimeSpan openFor)
     {
+        Interlocked.Increment(ref _openGeneration);
         var state = new CircuitBreakerState(_threshold, _clock() + openFor);
         await _store.OpenAsync(_key, state, openFor + FailureWindow, CancellationToken.None).ConfigureAwait(false);
         Volatile.Write(ref _dirty, 1);

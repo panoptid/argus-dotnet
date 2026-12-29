@@ -30,12 +30,37 @@ internal sealed class InMemoryCircuitBreakerStore : ICircuitBreakerStore
             state.OpenUntil));
 
     public ValueTask<int> AddFailureAsync(string key, TimeSpan timeToLive, CancellationToken cancellationToken) =>
-        new(Update(key, timeToLive, state => new CircuitBreakerState(state.Failures + 1, state.OpenUntil)).Failures);
+        new(Update(key, timeToLive, state => new CircuitBreakerState(
+            state.Failures == int.MaxValue ? int.MaxValue : state.Failures + 1,
+            state.OpenUntil)).Failures);
 
     public ValueTask ClearFailuresAsync(string key, CancellationToken cancellationToken)
     {
         Update(key, TimeSpan.Zero, state => new CircuitBreakerState(0, state.OpenUntil));
         return default;
+    }
+
+    /// <summary>
+    /// Sets <see cref="CircuitBreakerState.Failures"/> to zero unless the breaker is currently open
+    /// (within <paramref name="longestOpenPeriod"/>), reporting whether failures were cleared.
+    /// </summary>
+    internal bool TryClearFailuresIfClosed(string key, TimeSpan longestOpenPeriod)
+    {
+        lock (_entries)
+        {
+            var now = _clock();
+            var entry = Current(key, now);
+            var remaining = entry.State.OpenUntil - now;
+            if (remaining > TimeSpan.Zero && remaining <= longestOpenPeriod)
+            {
+                return false;
+            }
+            if (entry.Expires > now)
+            {
+                _entries[key] = new Entry(new CircuitBreakerState(0, entry.State.OpenUntil), entry.Expires);
+            }
+            return true;
+        }
     }
 
     public ValueTask OpenAsync(string key, CircuitBreakerState state, TimeSpan timeToLive, CancellationToken cancellationToken)
