@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -271,6 +272,85 @@ public sealed class DoctorTests
         Assert.Contains("(AS64500 EvilOrg)", message, StringComparison.Ordinal);
         Assert.DoesNotContain("\x1b", message, StringComparison.Ordinal);
         Assert.DoesNotContain("\u202e", message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Base_url_with_arg_token_path_is_redacted_in_reports_while_probes_hit_raw_url()
+    {
+        const string pathToken = "arg_test_0123456789ab";
+        var prefix = "/" + pathToken;
+        var seenPaths = new ConcurrentQueue<string>();
+
+        Task Handler(HttpContext context)
+        {
+            var path = context.Request.Path.Value ?? string.Empty;
+            seenPaths.Enqueue(path);
+            if (path == prefix + "/healthz")
+            {
+                return StubServer.Reply(200, "ok\n")(context);
+            }
+            if (path == prefix + "/v1/netintel/" + TestData.Ip
+                && context.Request.Headers.Authorization == "Bearer " + TestData.ApiKey)
+            {
+                return StubServer.Reply(
+                    200, """{"ip":"203.0.113.42","network":{"asn":64500,"organization":"Example Networks"},"degraded_signals":[]}""")(context);
+            }
+            return StubServer.Reply(404)(context);
+        }
+
+        await using var server = await StubServer.StartAsync(Handler);
+        var rawBaseUrl = server.Url + prefix;
+        var expectedRedactedUrl = server.Url + "/" + ArgusSdk.Redacted;
+
+        var (exitText, textOut, textErr) = await RunAsync(
+            new() { ["ARGUS_API_KEY"] = TestData.ApiKey }, "--base-url", rawBaseUrl, "--samples", "3");
+        Assert.Equal((0, ""), (exitText, textErr));
+        Assert.DoesNotContain(pathToken, textOut, StringComparison.Ordinal);
+        Assert.Contains("Endpoint: " + expectedRedactedUrl, textOut, StringComparison.Ordinal);
+        Assert.Contains("6 of 6 requests were answered", textOut, StringComparison.Ordinal);
+
+        var (exitJson, jsonOut, jsonErr) = await RunAsync(
+            new() { ["ARGUS_API_KEY"] = TestData.ApiKey }, "--base-url", rawBaseUrl, "--samples", "3", "--json");
+        Assert.Equal((0, ""), (exitJson, jsonErr));
+        Assert.DoesNotContain(pathToken, jsonOut, StringComparison.Ordinal);
+        using (var doc = JsonDocument.Parse(jsonOut))
+        {
+            Assert.Equal(expectedRedactedUrl, doc.RootElement.GetProperty("base_url").GetString());
+            Assert.True(doc.RootElement.GetProperty("ok").GetBoolean());
+            Assert.True(doc.RootElement.GetProperty("latency_ms").GetProperty("cold_total_p95").GetInt64() > 0);
+        }
+
+        var recorded = seenPaths.ToArray();
+        Assert.NotEmpty(recorded);
+        Assert.All(recorded, p => Assert.StartsWith(prefix + "/", p, StringComparison.Ordinal));
+        Assert.Contains(prefix + "/healthz", recorded);
+        Assert.Contains(prefix + "/v1/netintel/" + TestData.Ip, recorded);
+
+        // HTTPS check must also inspect the raw endpoint URL while redacting report.BaseUrl.
+        await using var httpsServer = await StubServer.StartAsync(Handler, https: true);
+        var httpsReport = await new ArgusDoctor(new DoctorOptions
+        {
+            BaseUrl = httpsServer.Url + prefix,
+            ApiKey = TestData.ApiKey,
+            Samples = 3,
+            ConfigureHandler = Trust(httpsServer),
+        }).RunAsync(CancellationToken.None);
+        Assert.True(httpsReport.Ok);
+        Assert.Equal(httpsServer.Url + "/" + ArgusSdk.Redacted, httpsReport.BaseUrl);
+        Assert.DoesNotContain(pathToken, httpsReport.BaseUrl, StringComparison.Ordinal);
+        Assert.DoesNotContain(httpsReport.Checks, check => check.Id == "tls");
+        Assert.Contains(httpsReport.Checks, check => check.Id == "network" && check.Message.Contains("HTTP/2.0 and TLS", StringComparison.Ordinal));
+
+        // Unreachable endpoint with an arg_* path segment must also redact BaseUrl in the health failure.
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        var (exitUnreachable, unreachableOut, unreachableErr) = await RunAsync(
+            new() { ["ARGUS_API_KEY"] = TestData.ApiKey }, "--base-url", $"http://127.0.0.1:{port}{prefix}");
+        Assert.Equal((1, ""), (exitUnreachable, unreachableErr));
+        Assert.DoesNotContain(pathToken, unreachableOut, StringComparison.Ordinal);
+        Assert.Contains($"No answer from http://127.0.0.1:{port}/{ArgusSdk.Redacted}:", unreachableOut, StringComparison.Ordinal);
     }
 
     [Fact]

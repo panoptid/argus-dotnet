@@ -192,6 +192,55 @@ public sealed class EvaluateTests
     }
 
     [Theory]
+    [InlineData("203.0.113.42")]
+    [InlineData("2001:db8::1")]
+    public async Task Http_error_titles_redact_the_request_ip_and_arg_tokens(string ip)
+    {
+        const string leakedToken = "arg_test_0123456789";
+        var escaped = Uri.EscapeDataString(ip);
+        var body = $$"""{"title":"Rejected {{ip.ToUpperInvariant()}} ({{escaped}}) token {{leakedToken}}","status":500}""";
+        await using var f = await Fixture.StartAsync(StubServer.Reply(500, body));
+
+        var decision = await f.Client.EvaluateOtpSendAsync(new EvaluateRequest { IpAddress = ip });
+        Assert.True(decision.FailOpen);
+        Assert.Equal("http_500", decision.FailOpenReason);
+        Assert.DoesNotContain(ip, decision.Error!.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(escaped, decision.Error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(leakedToken, decision.Error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(ip, decision.Error.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(leakedToken, decision.Error.ToString(), StringComparison.Ordinal);
+        Assert.Contains(ArgusSdk.Redacted, decision.Error.Message, StringComparison.Ordinal);
+
+        var logs = f.Logs.ToString();
+        Assert.DoesNotContain(ip, logs, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(escaped, logs, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(leakedToken, logs, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("203.0.113.42")]
+    [InlineData("2001:db8::1")]
+    public async Task Transport_errors_redact_the_request_ip_for_evaluate(string ip)
+    {
+        var escaped = Uri.EscapeDataString(ip);
+        using var http = new HttpClient(new DelegateHandler(_ =>
+            throw new HttpRequestException($"cannot evaluate {ip.ToUpperInvariant()} ({escaped})")));
+        await using var f = await Fixture.StartAsync(Allow, replace: d => d.HttpClient = http);
+
+        var decision = await f.Client.EvaluateOtpSendAsync(new EvaluateRequest { IpAddress = ip });
+        Assert.Equal(ArgusReasons.TransportError, decision.FailOpenReason);
+        Assert.Null(decision.Error!.InnerException);
+        Assert.DoesNotContain(ip, decision.Error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(escaped, decision.Error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(ip, decision.Error.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(ArgusSdk.Redacted, decision.Error.Message, StringComparison.Ordinal);
+
+        var logs = f.Logs.ToString();
+        Assert.DoesNotContain(ip, logs, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(escaped, logs, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
     [InlineData(301)]
     [InlineData(302)]
     [InlineData(307)]

@@ -162,6 +162,14 @@ internal sealed class StoreCircuitBreaker : ICircuitBreaker
 
     private async ValueTask SucceededAsync(bool isProbe)
     {
+        if (Volatile.Read(ref _dirty) == 0 && !isProbe)
+        {
+            return;
+        }
+        if (IsOpen(await _store.LoadAsync(_key, CancellationToken.None).ConfigureAwait(false)))
+        {
+            return;
+        }
         if (Interlocked.Exchange(ref _dirty, 0) == 1 || isProbe)
         {
             await _store.ClearFailuresAsync(_key, CancellationToken.None).ConfigureAwait(false);

@@ -15,6 +15,11 @@ public sealed class RedactorTests
     [InlineData("bad s3cret", "bad ***REDACTED***")]
     [InlineData("bad s3cret-and-more", "bad ***REDACTED***")]
     [InlineData("Authorization: bearer abc.def", "Authorization: Bearer ***REDACTED***")]
+    [InlineData("Authorization: Bearer arg_test_01234567", "Authorization: Bearer ***REDACTED***")]
+    [InlineData("token arg_12345678 leaked", "token ***REDACTED*** leaked")]
+    [InlineData("key=arg_test_AbCdEf01-23_45", "key=***REDACTED***")]
+    [InlineData("https://argus.example.com/arg_test_secret01/v1", "https://argus.example.com/***REDACTED***/v1")]
+    [InlineData("prefix_arg_test_secret01", "prefix_***REDACTED***")]
     [InlineData("call +12025550100 now", "call ***REDACTED*** now")]
     [InlineData("line\r\nbreak", "line  break")]
     [InlineData("status 503", "status 503")]
@@ -38,14 +43,19 @@ public sealed class RedactorTests
     [InlineData("a\u202ab\u202bc\u202cd\u202de\u202ef\u2066g\u2067h\u2068i\u2069j\u200ek\u200fl\u061cm", "abcdefghijklm")]
     [InlineData("null\0bell\x07ok", "nullbellok")]
     [InlineData("split s3\x1b[31mcret and +1202\u202e5550100", "split ***REDACTED*** and ***REDACTED***")]
+    [InlineData("split arg_\u202etest_secret01 and arg_1234\x1b[31m5678\x1b[0m", "split ***REDACTED*** and ***REDACTED***")]
     // What diagnostics need stays.
     [InlineData("Connection refused (127.0.0.1:41234)", "Connection refused (127.0.0.1:41234)")]
     [InlineData("no route to 203.0.113.42:443", "no route to 203.0.113.42:443")]
+    [InlineData("203.0.113.42 and 2001:db8::1", "203.0.113.42 and 2001:db8::1")]
+    [InlineData("connect host:8080 took 1500ms", "connect host:8080 took 1500ms")]
+    [InlineData("ruleset 2026-12-11.1", "ruleset 2026-12-11.1")]
     [InlineData("occurred_at 2026-12-20T12:00:00.000Z is out of range", "occurred_at 2026-12-20T12:00:00.000Z is out of range")]
     [InlineData("at 2026-12-20 12:00:00 UTC", "at 2026-12-20 12:00:00 UTC")]
     [InlineData("1048576 bytes in 00:00:10.5", "1048576 bytes in 00:00:10.5")]
     [InlineData("argus-dotnet/1.0.0 on .NET 10.0.1", "argus-dotnet/1.0.0 on .NET 10.0.1")]
     [InlineData("decision 019b8a14-c210-7d3e-8b1a-4f9e2c1108ab", "decision 019b8a14-c210-7d3e-8b1a-4f9e2c1108ab")]
+    [InlineData("region arg_ba and short arg_1234567 and ARG_BASE_URL", "region arg_ba and short arg_1234567 and ARG_BASE_URL")]
     [InlineData("UTC+05:30", "UTC+05:30")]
     public void Secrets_tokens_and_long_numbers_are_masked(string text, string expected) =>
         Assert.Equal(expected, Redactor.Redact(text));
@@ -66,6 +76,8 @@ public sealed class RedactorTests
         Assert.Same(harmless, Redactor.Vet(harmless));
         Assert.Null(Redactor.Vet(new InvalidOperationException("outer", new TimeoutException("key s3cret"))));
         Assert.Null(Redactor.Vet(new InvalidOperationException("Authorization: Bearer abc")));
+        Assert.Null(Redactor.Vet(new InvalidOperationException("token arg_test_01234567")));
+        Assert.Null(Redactor.Vet(new InvalidOperationException("outer", new TimeoutException("split arg_\u202etest_01234567"))));
         Assert.Null(Redactor.Vet(new InvalidOperationException("outer", new TimeoutException("+12025550100"))));
         Assert.Null(Redactor.Vet(new InvalidOperationException("outer", new TimeoutException("dialing (202) 555-0100"))));
         Assert.Null(Redactor.Vet(new InvalidOperationException("number +62 812\n0000 0123")));
@@ -79,7 +91,7 @@ public sealed class RedactorTests
     public void Redacting_hostile_text_takes_linear_time()
     {
         var watch = Stopwatch.StartNew();
-        foreach (var unit in new[] { "\u009d", "\u009b", "\x1b]", "\x1b[", "\x1bP" })
+        foreach (var unit in new[] { "\u009d", "\u009b", "\x1b]", "\x1b[", "\x1bP", "arg_", "arg_1234567 " })
         {
             Redactor.Redact(string.Concat(Enumerable.Repeat(unit, 30_000)));
         }

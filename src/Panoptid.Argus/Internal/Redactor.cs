@@ -21,6 +21,9 @@ internal sealed class Redactor
 
     private static readonly Regex Bearer = new(@"bearer\s+\S+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    /// <summary>Argus API keys (<c>arg_...</c>) even when they differ from the configured key.</summary>
+    private static readonly Regex ArgusKey = new(@"arg_[A-Za-z0-9_-]{8,}", RegexOptions.CultureInvariant);
+
     /// <summary>
     /// ANSI/VT escape sequences: 7-bit/8-bit CSI, OSC, DCS/SOS/PM/APC, and 2-byte Fe escapes.
     /// </summary>
@@ -226,6 +229,7 @@ internal sealed class Redactor
             text = ReplaceIgnoreCase(text, token, ArgusSdk.Redacted);
         }
         text = Bearer.Replace(text, "Bearer " + ArgusSdk.Redacted);
+        text = ArgusKey.Replace(text, ArgusSdk.Redacted);
         return PhoneLike.Replace(text, ArgusSdk.Redacted);
     }
 
