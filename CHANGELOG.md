@@ -7,6 +7,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-30
+
 ### Fixed
 
 - `StoreCircuitBreaker` no longer clears the failure streak or logs recovery when an
@@ -281,7 +283,8 @@ First public release of `Panoptid.Argus`, `Panoptid.Argus.DependencyInjection` a
   `Idempotency-Key` and `event_id` values are replaced by their SHA-256.
 - Responses longer than 1 MiB are refused.
 
-[Unreleased]: https://github.com/panoptid/argus-dotnet/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/panoptid/argus-dotnet/compare/v2.0.1...HEAD
+[2.0.1]: https://github.com/panoptid/argus-dotnet/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/panoptid/argus-dotnet/compare/v1.5.0...v2.0.0
 [1.5.0]: https://github.com/panoptid/argus-dotnet/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/panoptid/argus-dotnet/compare/v1.3.0...v1.4.0
